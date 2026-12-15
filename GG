@@ -1,669 +1,812 @@
 --[[
-    ARCEUS SLEIGH LOG v5  ::  specialized traffic logger + client source dumper
+    ARCEUS // MARKETPLACE CHEAT v2
     executor : Arceus X (Android) / syn-compatible
-    writes   : /storage/emulated/0/Arceus X/Workspace/arceus_sleigh_log.txt
-               /storage/emulated/0/Arceus X/Workspace/arceus_sleigh_src.txt
+    place    : sleigh-run style game (place_id 134649509355224)
+    boards   : GUN SHOP · SELL SHOP · BASE · REWARD · TUNER
 
-    v5:
-      - timestamps fixed (os.date %H:%M:%S + os.clock ms)
-      - node cap 150k (last run hit 60k exactly)
-      - children of matched folders/models logged too (childof= marker)
-      - matched LocalScript/ModuleScript sources dumped via decompile/getsource
-      - DUMP CLIENT SRC button (works without logging)
+    v2:
+      - NO teleport buttons. Every feature toggle warps on its own:
+          GUN SHOP  : ON -> warp to gun shopkeeper -> buy affordable guns
+          SELL SHOP : ON -> warp to sell shopkeeper -> sell pets BELOW chosen rarity
+          BASE      : ON -> warp to base center     -> place pets ABOVE chosen rarity
+      - rarity is a drop-down bar (tap -> list appears)
+      - every toggle defaults OFF
 ]]
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
-local CFG = {
-    file = "arceus_sleigh_log.txt",
-    src_file = "arceus_sleigh_src.txt",
-    keywords = { "sleigh" },
-    max_arch = 400,
-    max_nodes = 150000,
-    soft_cap_mb = 48,
-    src_limit = 180 * 1024,
-}
+local player = Players.LocalPlayer
+
+local RARITIES = {"Common","Uncommon","Rare","Epic","Legendary","Mythic","Secret","Ancient","Divine"}
+local RARITY_RANK = {}
+for i, r in ipairs(RARITIES) do RARITY_RANK[r] = i end
+local RARITY_SORTED = {}
+for _, r in ipairs(RARITIES) do RARITY_SORTED[#RARITY_SORTED + 1] = r end
+table.sort(RARITY_SORTED, function(a, b) return #a > #b end)
 
 --=============================================================================
 -- utils
 --=============================================================================
-local pack = table.pack or function(...)
-    return { n = select("#", ...), ... }
-end
-local unpack_fn = table.unpack
-if not unpack_fn then unpack_fn = unpack end
-
-local function hms()
-    local ok, s = pcall(function() return os.date("%H:%M:%S") end)
-    if ok and type(s) == "string" then return s end
-    local ok2, s2 = pcall(function()
-        return DateTime.now():FormatLocalTime("HH:mm:ss", "en-us")
-    end)
-    if ok2 and type(s2) == "string" then return s2 end
-    return "00:00:00"
-end
-
-local function stamp()
-    return string.format("%s.%03d", hms(), math.floor((os.clock() % 1) * 1000))
-end
-
-local function now_str()
-    local ok, s = pcall(function()
-        return DateTime.now():FormatLocalTime("YYYY-MM-DD HH:mm:ss", "en-us")
-    end)
-    if ok and type(s) == "string" then return s end
-    local ok2, s2 = pcall(function() return os.date("%Y-%m-%d %H:%M:%S") end)
-    if ok2 and type(s2) == "string" then return s2 end
-    return tostring(os.time())
-end
-
-local function ser_arg(v, depth)
-    depth = depth or 0
-    local t = typeof(v)
-    if t == "nil" then return "nil" end
-    if t == "boolean" or t == "number" then return tostring(v) end
-    if t == "string" then
-        local s = v
-        if #s > 160 then s = s:sub(1, 160) .. "..." end
-        s = s:gsub("\\", "\\\\")
-        s = s:gsub("\"", "\\\"")
-        s = s:gsub("\n", "\\n")
-        s = s:gsub("\r", "\\r")
-        s = s:gsub("\t", "\\t")
-        return '"' .. s .. '"'
-    end
-    if t == "Instance" then
-        local okc, cls = pcall(function() return v.ClassName end)
-        local okn, nm = pcall(function() return v.Name end)
-        return (okc and cls or "Instance") .. "@" .. (okn and nm or "?")
-    end
-    if t == "EnumItem" then
-        local okn, nm = pcall(function() return v.Name end)
-        local oke, en = pcall(function() return v.EnumType end)
-        return "Enum." .. tostring(oke and en or "?") .. "." .. tostring(okn and nm or "?")
-    end
-    if t == "Vector3" or t == "Vector2" or t == "CFrame" or t == "Color3"
-        or t == "UDim2" or t == "BrickColor" then
-        local ok, s = pcall(function() return tostring(v) end)
-        return ok and s or t
-    end
-    if t == "table" then
-        if depth >= 3 then return "{...}" end
-        local parts = {}
-        local count = 0
-        pcall(function()
-            for k, val in pairs(v) do
-                count = count + 1
-                if count > 20 then
-                    parts[#parts + 1] = "..."
-                    break
-                end
-                if type(k) == "number" then
-                    parts[#parts + 1] = ser_arg(val, depth + 1)
-                else
-                    parts[#parts + 1] = tostring(k) .. "=" .. ser_arg(val, depth + 1)
-                end
-            end
-        end)
-        local joined = table.concat(parts, ",")
-        if #joined > 260 then joined = joined:sub(1, 260) .. "..." end
-        return "{" .. joined .. "}"
-    end
-    if t == "function" then return "function" end
-    return t
-end
+local function lower(s) return string.lower(tostring(s or "")) end
 
 local function path_of(inst)
     local parts = {}
     local cur = inst
     local guard = 0
-    while cur and cur ~= game and guard < 28 do
-        local ok, nm = pcall(function() return cur.Name end)
+    while cur and cur ~= game and guard < 30 do
+        parts[#parts + 1] = cur.Name
+        local ok, par = pcall(function() return cur.Parent end)
         if not ok then break end
-        parts[#parts + 1] = tostring(nm)
-        local okp, par = pcall(function() return cur.Parent end)
-        if not okp then break end
         cur = par
         guard = guard + 1
     end
     local out = {}
     for i = #parts, 1, -1 do out[#out + 1] = parts[i] end
-    if cur == game then return "game/" .. table.concat(out, "/") end
     return table.concat(out, "/")
 end
 
-local SKIP_CLASS = {
-    CoreGui = true, Stats = true, VirtualUser = true, Selection = true,
-    PlayerGui = true, Camera = true,
-}
-
---=============================================================================
--- auto-filter  (name or ancestor name contains a keyword)
---=============================================================================
-local TARGET_CACHE = setmetatable({}, { __mode = "k" })
-
-local function is_target(inst)
-    if typeof(inst) ~= "Instance" then return false end
-    if TARGET_CACHE[inst] then return true end
-    local cur = inst
-    local guard = 0
-    while cur and cur ~= game and guard < 32 do
-        local ok, nm = pcall(function() return cur.Name end)
-        if ok and type(nm) == "string" then
-            local ln = string.lower(nm)
-            for _, kw in ipairs(CFG.keywords) do
-                if string.find(ln, kw, 1, true) then
-                    TARGET_CACHE[inst] = true
-                    return true
-                end
-            end
+local function resolve_path(str)
+    str = tostring(str or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if str == "" then return nil end
+    if lower(str):sub(1, 5) == "game/" then str = str:sub(6) end
+    local cur = game
+    for seg in string.gmatch(str, "[^/]+") do
+        local nxt = nil
+        pcall(function() nxt = cur:FindFirstChild(seg) end)
+        if not nxt then
+            local ok2, s = pcall(function() return game:GetService(seg) end)
+            if ok2 then nxt = s end
         end
-        local okp, par = pcall(function() return cur.Parent end)
-        if not okp then break end
+        if not nxt then return nil end
+        cur = nxt
+    end
+    return cur
+end
+
+local function norm_rarity(s)
+    if type(s) ~= "string" then return nil end
+    local l = s:lower()
+    for _, r in ipairs(RARITY_SORTED) do
+        if string.find(l, r:lower(), 1, true) then return r end
+    end
+    return nil
+end
+
+local function prompt_text(p)
+    if p:IsA("ProximityPrompt") then
+        local parts = {}
+        local ok1, a = pcall(function() return p.ActionText end)
+        local ok2, o = pcall(function() return p.ObjectText end)
+        if ok1 and a then parts[#parts + 1] = tostring(a) end
+        if ok2 and o then parts[#parts + 1] = tostring(o) end
+        parts[#parts + 1] = tostring(p.Name)
+        return lower(table.concat(parts, " "))
+    elseif p:IsA("ClickDetector") then
+        local t = tostring(p.Name)
+        if p.Parent then t = t .. " " .. tostring(p.Parent.Name) end
+        return lower(t)
+    end
+    return lower(p.Name)
+end
+
+local function collect_interactables(root, limit)
+    local out = {}
+    if not root then return out end
+    local ok, desc = pcall(function() return root:GetDescendants() end)
+    if not ok then return out end
+    for _, d in ipairs(desc) do
+        if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+            out[#out + 1] = d
+            if limit and #out >= limit then break end
+        end
+    end
+    return out
+end
+
+local function collect_buttons(root, limit)
+    local out = {}
+    if not root then return out end
+    local ok, desc = pcall(function() return root:GetDescendants() end)
+    if not ok then return out end
+    for _, d in ipairs(desc) do
+        if d:IsA("GuiButton") and d.Visible then
+            out[#out + 1] = d
+            if limit and #out >= limit then break end
+        end
+    end
+    return out
+end
+
+local function gui_visible(btn)
+    local gui = player:FindFirstChild("PlayerGui")
+    local cur = btn
+    for i = 1, 10 do
+        if not cur then return false end
+        if cur:IsA("GuiObject") and cur.Visible == false then return false end
+        if cur == gui then break end
+        local ok, par = pcall(function() return cur.Parent end)
+        if not ok then break end
         cur = par
-        guard = guard + 1
+    end
+    local ok2, sz = pcall(function() return btn.AbsoluteSize end)
+    if ok2 and sz and (sz.X < 2 or sz.Y < 2) then return false end
+    return true
+end
+
+local fire_cd = setmetatable({}, { __mode = "k" })
+
+local function can_fire(key, cooldown)
+    cooldown = cooldown or 0.3
+    local t = os.clock()
+    local last = fire_cd[key]
+    if last and (t - last) < cooldown then return false end
+    fire_cd[key] = t
+    return true
+end
+
+local function fire_interactable(obj)
+    if obj:IsA("ProximityPrompt") then
+        if type(fireproximityprompt) == "function" then
+            local ok = pcall(fireproximityprompt, obj)
+            if ok then return true end
+        end
+        return false
+    elseif obj:IsA("ClickDetector") then
+        if type(fireclickdetector) == "function" then
+            local ok = pcall(fireclickdetector, obj, 1)
+            if ok then return true end
+        end
+        return pcall(function() obj.MouseClick:Fire() end)
     end
     return false
 end
 
---=============================================================================
--- writers (append stream, buffered fallback)
---=============================================================================
-local function make_writer(file)
-    local w = {
-        file = file,
-        append_ok = type(appendfile) == "function",
-        started = false,
-        pending = {},
-        bytes = 0,
-    }
-    function w.write(text)
-        w.bytes = w.bytes + #text
-        if w.append_ok then
-            local ok
-            if not w.started then
-                ok = pcall(writefile, w.file, text)
-            else
-                ok = pcall(appendfile, w.file, text)
-            end
-            if ok then w.started = true return true end
-            w.append_ok = false
-            w.pending[#w.pending + 1] = text
-            return false
-        else
-            w.pending[#w.pending + 1] = text
-            return true
-        end
+local VIM = nil
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+
+local function simulate_click(btn)
+    if not btn then return false end
+    if type(clickbutton) == "function" then
+        local ok = pcall(clickbutton, btn)
+        if ok then return true end
     end
-    function w.finalize()
-        if #w.pending > 0 then
-            local blob = table.concat(w.pending)
-            w.pending = {}
-            local existing = ""
-            if w.started then
-                local okr, cur = pcall(readfile, w.file)
-                if okr and type(cur) == "string" then existing = cur end
-            end
-            pcall(writefile, w.file, existing .. blob)
-        end
+    if VIM then
+        local ok = pcall(function()
+            local p = btn.AbsolutePosition
+            local s = btn.AbsoluteSize
+            local x, y = p.X + s.X / 2, p.Y + s.Y / 2
+            VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+            task.wait(0.03)
+            VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+        end)
+        if ok then return true end
     end
-    return w
+    local ok2 = pcall(function() btn.MouseButton1Click:Fire() end)
+    if ok2 then return true end
+    return pcall(function() btn.Activated:Fire() end)
 end
 
 --=============================================================================
--- log store
+-- money / price
 --=============================================================================
-local LOG = {
-    on = false,
-    file = CFG.file,
-    queue = {},
-    counts = {},
-    remotes = {},
-    records = 0,
-    t0 = 0,
-    writer = nil,
-    flush_cb = nil,
+local function get_money()
+    local ok, ls = pcall(function() return player:FindFirstChild("leaderstats") end)
+    if ok and ls then
+        for _, v in ipairs(ls:GetChildren()) do
+            if v:IsA("ValueBase") then
+                local n = lower(v.Name)
+                if n:find("money") or n:find("cash") or n:find("coin") or n:find("gem") then
+                    local num = tonumber(v.Value)
+                    if num then return num end
+                end
+            end
+        end
+    end
+    local ok2, attrs = pcall(function() return player:GetAttributes() end)
+    if ok2 and type(attrs) == "table" then
+        for k, v in pairs(attrs) do
+            local n = lower(k)
+            if (n:find("money") or n:find("cash") or n:find("coin") or n:find("gem")) and type(v) == "number" then
+                return v
+            end
+        end
+    end
+    return nil
+end
+
+local function parse_amount(s)
+    if type(s) ~= "string" then return nil end
+    local t = s:lower()
+    local num, suf = t:match("%$%s*([%d,%.]+)%s*([km]?)")
+    if not num then num, suf = t:match("([%d,%.]+)%s*([km]?)%s*coins?") end
+    if not num then num, suf = t:match("([%d,%.]+)%s*([km]?)%s*cash") end
+    if not num then num, suf = t:match("([%d,%.]+)%s*([km]?)%s*money") end
+    if not num then num, suf = t:match("([%d,%.]+)%s*([km]?)%s*gems?") end
+    if not num then num, suf = t:match("([%d,%.]+)%s*([km])") end
+    if not num then return nil end
+    local n = tonumber((num:gsub(",", "")))
+    if not n then return nil end
+    if suf == "k" then n = n * 1000 elseif suf == "m" then n = n * 1000000 end
+    return n
+end
+
+local function get_price(inst)
+    if not inst then return nil end
+    for _, key in ipairs({"Price", "price", "Cost", "cost", "BuyPrice", "buyprice"}) do
+        local ok, v = pcall(function() return inst:GetAttribute(key) end)
+        if ok and v ~= nil then
+            if type(v) == "number" then return v end
+            local n = parse_amount(tostring(v))
+            if n then return n end
+        end
+    end
+
+    local root = inst
+    if inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") or inst:IsA("GuiObject") then
+        root = inst.Parent or inst
+    end
+
+    local found = nil
+    if root then
+        local count = 0
+        pcall(function()
+            for _, d in ipairs(root:GetDescendants()) do
+                count = count + 1
+                if count > 400 then break end
+                if d:IsA("ValueBase") then
+                    local n = lower(d.Name)
+                    if n:find("price") or n:find("cost") then
+                        local num = tonumber(d.Value)
+                        if num then found = num return end
+                    end
+                elseif d:IsA("TextLabel") or d:IsA("TextButton") then
+                    local num = parse_amount(d.Text)
+                    if num then found = num return end
+                end
+            end
+        end)
+    end
+    if found then return found end
+
+    local n = parse_amount(inst.Name)
+    if n then return n end
+    if inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") then
+        local n2 = parse_amount(prompt_text(inst))
+        if n2 then return n2 end
+    elseif inst:IsA("GuiObject") then
+        local n3 = parse_amount(inst.Text or "")
+        if n3 then return n3 end
+    end
+    return nil
+end
+
+--=============================================================================
+-- anchors / teleport
+--=============================================================================
+local function anchor_part(anchor)
+    if not anchor then return nil end
+    if anchor:IsA("BasePart") then return anchor end
+    if anchor:IsA("Model") and anchor.PrimaryPart then return anchor.PrimaryPart end
+    local ok, p = pcall(function() return anchor:FindFirstChildWhichIsA("BasePart", true) end)
+    if ok then return p end
+    return nil
+end
+
+local function hrp()
+    local ch = player.Character
+    if not ch then return nil end
+    return ch:FindFirstChild("HumanoidRootPart")
+end
+
+local function get_pos(anchor)
+    local p = anchor_part(anchor)
+    if p then return p.Position end
+    return nil
+end
+
+local function dist_to_pos(pos)
+    local h = hrp()
+    if not h or not pos then return math.huge end
+    return (h.Position - pos).Magnitude
+end
+
+local TP_CD = { gun = 0, sell = 0, base = 0 }
+
+local function warp_to_pos(key, pos, radius)
+    if not pos then return false end
+    local h = hrp()
+    if not h then return false end
+    if (h.Position - pos).Magnitude <= (radius or 20) then return true end
+    local now = os.clock()
+    if now - (TP_CD[key] or 0) < 1.5 then return false end
+    TP_CD[key] = now
+    h.CFrame = CFrame.new(pos + Vector3.new(0, 4, 0))
+    return true
+end
+
+local function anchor_from_interactable(it)
+    local cur = it
+    local guard = 0
+    while cur and guard < 6 do
+        if cur:IsA("BasePart") then return cur end
+        local ok, par = pcall(function() return cur.Parent end)
+        if not ok then break end
+        cur = par
+        guard = guard + 1
+    end
+    local par = it.Parent
+    if par then
+        local ok, part = pcall(function() return par:FindFirstChildWhichIsA("BasePart", true) end)
+        if ok and part then return part end
+    end
+    return nil
+end
+
+local function shop_keeper_anchor(shop)
+    if not shop then return nil end
+    for _, it in ipairs(collect_interactables(shop, 500)) do
+        local txt = prompt_text(it)
+        if txt:find("gun", 1, true) or txt:find("weapon", 1, true)
+            or txt:find("buy", 1, true) or txt:find("sell", 1, true)
+            or txt:find("pet", 1, true) or txt:find("shop", 1, true) then
+            local a = anchor_from_interactable(it)
+            if a then return a end
+        end
+    end
+    return anchor_part(shop)
+end
+
+local function base_center(base)
+    if not base then return nil end
+    local sum = Vector3.new(0, 0, 0)
+    local n = 0
+    local ok, desc = pcall(function() return base:GetDescendants() end)
+    if ok then
+        for _, d in ipairs(desc) do
+            if d:IsA("BasePart") then
+                sum = sum + d.Position
+                n = n + 1
+                if n >= 80 then break end
+            end
+        end
+    end
+    if n == 0 then return get_pos(base) end
+    return sum / n
+end
+
+--=============================================================================
+-- discovery
+--=============================================================================
+local SHOPS = {
+    gun = nil, sell = nil, base = nil,
+    gun_list = {}, sell_list = {}, base_list = {},
+    last_scan = 0,
+    manual_gun = nil, manual_sell = nil, manual_base = nil,
 }
 
-local function enqueue(tag, line)
-    LOG.queue[#LOG.queue + 1] = line
-    LOG.counts[tag] = (LOG.counts[tag] or 0) + 1
-    LOG.records = LOG.records + 1
-end
+local function refresh_discovery(force)
+    local now = os.clock()
+    if not force and now - SHOPS.last_scan < 4 then return end
+    SHOPS.last_scan = now
 
-local function flush_log()
-    if not LOG.writer then return end
-    if #LOG.queue == 0 then return end
-    local chunk = table.concat(LOG.queue, "\n") .. "\n"
-    LOG.queue = {}
-    LOG.writer.write(chunk)
-end
-
---=============================================================================
--- architecture scan  (auto discovery, one level of children of matches)
---=============================================================================
-local scripts_found = {}
-local script_set = setmetatable({}, { __mode = "k" })
-local scan_running = false
-local dump_sources
-
-local function spawn_arch_scan(standalone)
-    if scan_running then return end
-    scan_running = true
-    task.spawn(function()
-        local found, remotes = 0, 0
-        local seen = {}
-        local queue = { game }
-        local head = 1
-        local visited = 0
-
-        local function note(inst, extra)
-            if seen[inst] then return end
+    local guns, sells, bases = {}, {}, {}
+    local seen = {}
+    local function add(list, inst)
+        if inst and not seen[inst] then
             seen[inst] = true
-            local okc, cls = pcall(function() return inst.ClassName end)
-            cls = okc and cls or "?"
-            if cls == "RemoteEvent" or cls == "RemoteFunction" then remotes = remotes + 1 end
-            found = found + 1
-            if found <= CFG.max_arch and LOG.on then
-                local okp, path = pcall(path_of, inst)
-                local tail = extra or ""
-                if cls == "ProximityPrompt" then
-                    local ok1, at = pcall(function() return inst.ActionText end)
-                    local ok2, ot = pcall(function() return inst.ObjectText end)
-                    tail = tail .. " action=" .. tostring(ok1 and at or "") ..
-                           " object=" .. tostring(ok2 and ot or "")
+            list[#list + 1] = inst
+        end
+    end
+
+    local ok, desc = pcall(function() return workspace:GetDescendants() end)
+    if ok then
+        for _, d in ipairs(desc) do
+            local nm = lower(d.Name)
+            if nm:find("shop", 1, true) or nm:find("store", 1, true)
+                or nm:find("market", 1, true) or nm:find("stall", 1, true)
+                or nm:find("vendor", 1, true) then
+                if nm:find("gun", 1, true) or nm:find("weapon", 1, true) then
+                    add(guns, d)
                 end
-                enqueue("ARCH", stamp() .. " | ARCH | " .. cls .. " | " ..
-                    tostring(okp and path or "?") .. " | - | (-" .. tail .. ")")
+                if nm:find("sell", 1, true) or nm:find("pet", 1, true) then
+                    add(sells, d)
+                end
             end
-            if cls == "LocalScript" or cls == "ModuleScript" or cls == "Script" then
-                if not script_set[inst] then
-                    script_set[inst] = true
-                    scripts_found[#scripts_found + 1] = inst
+            if d:IsA("SpawnLocation") then add(bases, d) end
+            if nm ~= "baseplate" and not nm:find("database", 1, true)
+                and (nm == "base" or nm:find("base", 1, true) or nm:find("plot", 1, true)) then
+                add(bases, d)
+            end
+        end
+    end
+
+    SHOPS.gun_list = guns
+    SHOPS.sell_list = sells
+    SHOPS.base_list = bases
+
+    if SHOPS.manual_gun and SHOPS.manual_gun.Parent then
+        SHOPS.gun = SHOPS.manual_gun
+    elseif not SHOPS.gun or not SHOPS.gun.Parent then
+        SHOPS.gun = guns[1]
+    end
+
+    if SHOPS.manual_sell and SHOPS.manual_sell.Parent then
+        SHOPS.sell = SHOPS.manual_sell
+    elseif not SHOPS.sell or not SHOPS.sell.Parent then
+        SHOPS.sell = sells[1]
+    end
+
+    if SHOPS.manual_base and SHOPS.manual_base.Parent then
+        SHOPS.base = SHOPS.manual_base
+    elseif not SHOPS.base or not SHOPS.base.Parent then
+        SHOPS.base = bases[1]
+    end
+end
+
+--=============================================================================
+-- state
+--=============================================================================
+local state = {
+    auto_gun = false,
+    auto_sell = false,
+    auto_base = false,
+    auto_daily = false,
+    auto_xmas = false,
+    sell_below = "Mythic",
+    base_above = "Mythic",
+    tune_note = "",
+    tune_note_at = 0,
+    last_sell_click = 0,
+}
+
+--=============================================================================
+-- rarity context
+--=============================================================================
+local function context_rarity(inst, levels)
+    levels = levels or 7
+    local cur = inst
+    for i = 1, levels do
+        if not cur then break end
+        local okA, a = pcall(function() return cur:GetAttribute("Rarity") end)
+        if okA and a ~= nil then
+            local r = norm_rarity(tostring(a))
+            if r then return r end
+        end
+        local okc, kids = pcall(function() return cur:GetChildren() end)
+        if okc then
+            for _, c in ipairs(kids) do
+                if c:IsA("StringValue") and lower(c.Name):find("rarity", 1, true) then
+                    local r = norm_rarity(tostring(c.Value))
+                    if r then return r end
+                end
+            end
+            for _, c in ipairs(kids) do
+                if c:IsA("TextLabel") or c:IsA("TextButton") then
+                    local r = norm_rarity(c.Text)
+                    if r then return r end
                 end
             end
         end
+        if cur:IsA("TextLabel") or cur:IsA("TextButton") then
+            local r = norm_rarity(cur.Text)
+            if r then return r end
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
 
-        while head <= #queue and visited < CFG.max_nodes do
-            if (not standalone) and (not LOG.on) then break end
-            local inst = queue[head]
-            head = head + 1
-            visited = visited + 1
+local function name_rarity_of(inst)
+    local r = norm_rarity(inst and inst.Name or "")
+    if r then return r end
+    local ok, kids = pcall(function() return inst:GetChildren() end)
+    if ok then
+        for _, c in ipairs(kids) do
+            if c:IsA("StringValue") and lower(c.Name):find("rarity", 1, true) then
+                local rr = norm_rarity(tostring(c.Value))
+                if rr then return rr end
+            end
+        end
+    end
+    return nil
+end
 
-            if inst ~= game then
-                local okn, nm = pcall(function() return inst.Name end)
-                if okn and type(nm) == "string" then
-                    local ln = string.lower(nm)
-                    local hit = false
-                    for _, kw in ipairs(CFG.keywords) do
-                        if string.find(ln, kw, 1, true) then hit = true break end
+--=============================================================================
+-- steps
+--=============================================================================
+local function step_auto_gun()
+    local shop = SHOPS.gun
+    if not shop then return end
+
+    local keeper = shop_keeper_anchor(shop)
+    local kpos = get_pos(keeper)
+    if not kpos then return end
+
+    warp_to_pos("gun", kpos, 20)
+    if dist_to_pos(kpos) > 140 then return end
+
+    local money = get_money()
+
+    for _, it in ipairs(collect_interactables(shop, 700)) do
+        local txt = prompt_text(it)
+        if txt:find("buy", 1, true) or txt:find("purchase", 1, true)
+            or txt:find("unlock", 1, true) or txt:find("equip", 1, true) then
+            local price = get_price(it)
+            if price == nil or money == nil or price <= money then
+                if can_fire(it, 0.5) then fire_interactable(it) end
+            end
+        end
+    end
+
+    local gui = player:FindFirstChild("PlayerGui")
+    if gui then
+        for _, b in ipairs(collect_buttons(gui, 800)) do
+            if gui_visible(b) then
+                local t = lower(b.Text)
+                if t:find("buy", 1, true) or t:find("purchase", 1, true) then
+                    local pth = lower(path_of(b))
+                    if pth:find("gun", 1, true) or pth:find("shop", 1, true) or pth:find("weapon", 1, true) then
+                        local price = get_price(b)
+                        if price == nil or money == nil or price <= money then
+                            if can_fire(b, 0.6) then simulate_click(b) end
+                        end
                     end
-                    if hit then
-                        note(inst, "")
-                        local okcc, cls = pcall(function() return inst.ClassName end)
-                        if okcc and (cls == "Folder" or cls == "Model" or cls == "Configuration") then
-                            local okk, kids = pcall(inst.GetChildren, inst)
-                            if okk then
-                                for i = 1, #kids do
-                                    note(kids[i], " childof=" .. nm)
-                                end
+                end
+            end
+        end
+    end
+end
+
+local function step_auto_sell()
+    local shop = SHOPS.sell
+    if not shop then return end
+
+    local threshold = RARITY_RANK[state.sell_below] or 0
+    if threshold <= 1 then return end  -- cannot sell below Common
+
+    local keeper = shop_keeper_anchor(shop)
+    local kpos = get_pos(keeper)
+    if not kpos then return end
+
+    warp_to_pos("sell", kpos, 18)
+    if dist_to_pos(kpos) > 140 then return end
+
+    for _, it in ipairs(collect_interactables(shop, 700)) do
+        local txt = prompt_text(it)
+        if txt:find("sell", 1, true) or txt:find("trade", 1, true) then
+            local rar = norm_rarity(txt) or context_rarity(it)
+            if rar then
+                local rank = RARITY_RANK[rar] or 0
+                if rank > 0 and rank < threshold then
+                    if can_fire(it, 0.6) then fire_interactable(it) end
+                end
+            end
+        end
+    end
+
+    local gui = player:FindFirstChild("PlayerGui")
+    if gui then
+        for _, b in ipairs(collect_buttons(gui, 1200)) do
+            if gui_visible(b) then
+                local t = lower(b.Text)
+                if t:find("sell", 1, true) then
+                    local rar = context_rarity(b, 8) or name_rarity_of(b)
+                    if rar then
+                        local rank = RARITY_RANK[rar] or 0
+                        if rank > 0 and rank < threshold then
+                            if can_fire(b, 0.7) then
+                                simulate_click(b)
+                                state.last_sell_click = os.clock()
                             end
                         end
                     end
                 end
             end
+        end
+    end
+end
 
-            local okc2, kids = pcall(inst.GetChildren, inst)
-            if okc2 then
-                for i = 1, #kids do
-                    local k = kids[i]
-                    local okk, kc = pcall(function() return k.ClassName end)
-                    if okk and not SKIP_CLASS[kc] then
-                        queue[#queue + 1] = k
+local function step_auto_base()
+    local base = SHOPS.base
+    if not base then return end
+
+    local threshold = RARITY_RANK[state.base_above] or 0
+    if threshold <= 0 then return end
+
+    local center = base_center(base)
+    if not center then return end
+
+    warp_to_pos("base", center, 20)
+    if dist_to_pos(center) > 140 then return end
+
+    for _, it in ipairs(collect_interactables(base, 500)) do
+        local txt = prompt_text(it)
+        if txt:find("place", 1, true) or txt:find("drop", 1, true)
+            or txt:find("put", 1, true) or txt:find("equip", 1, true)
+            or txt:find("position", 1, true) then
+            local rar = context_rarity(it) or norm_rarity(txt)
+            if rar then
+                local rank = RARITY_RANK[rar] or 0
+                if rank > threshold then
+                    if can_fire(it, 0.6) then fire_interactable(it) end
+                end
+            end
+        end
+    end
+
+    local gui = player:FindFirstChild("PlayerGui")
+    if gui then
+        for _, b in ipairs(collect_buttons(gui, 1200)) do
+            if gui_visible(b) then
+                local t = lower(b.Text)
+                if t:find("place", 1, true) or t:find("drop", 1, true)
+                    or t:find("put", 1, true) or t:find("equip", 1, true) then
+                    local pth = lower(path_of(b))
+                    local in_scope = pth:find("base", 1, true) or pth:find("pet", 1, true)
+                        or pth:find("inventory", 1, true) or pth:find("inv", 1, true)
+                        or pth:find("shop", 1, true)
+                    if in_scope then
+                        local rar = context_rarity(b, 8) or name_rarity_of(b)
+                        if rar then
+                            local rank = RARITY_RANK[rar] or 0
+                            if rank > threshold then
+                                if can_fire(b, 0.7) then simulate_click(b) end
+                            end
+                        end
                     end
                 end
             end
+        end
+    end
+end
 
-            if visited % 350 == 0 then
-                task.wait()
-                pcall(flush_log)
+local PROMPT_CACHE = { list = {}, at = 0 }
+
+local function all_prompts()
+    local now = os.clock()
+    if now - PROMPT_CACHE.at < 1.5 then return PROMPT_CACHE.list end
+    local list = {}
+    local ok, desc = pcall(function() return workspace:GetDescendants() end)
+    if ok then
+        for _, d in ipairs(desc) do
+            if d:IsA("ProximityPrompt") then
+                list[#list + 1] = d
+                if #list >= 1200 then break end
             end
         end
-
-        if LOG.on then
-            enqueue("ARCH", stamp() .. " | ARCH | SUMMARY | - | - | (matches=" ..
-                found .. " remotes=" .. remotes .. " scanned=" .. visited .. ")")
-            pcall(flush_log)
-        end
-
-        scan_running = false
-        if #scripts_found > 0 then
-            pcall(dump_sources)
-        end
-    end)
+    end
+    PROMPT_CACHE.list, PROMPT_CACHE.at = list, now
+    return list
 end
 
---=============================================================================
--- client source dump
---=============================================================================
-local function get_source(inst)
-    if type(decompile) == "function" then
-        local ok, s = pcall(decompile, inst)
-        if ok and type(s) == "string" and #s > 0 then return s, "decompile" end
-    end
-    if type(getsource) == "function" then
-        local ok, s = pcall(getsource, inst)
-        if ok and type(s) == "string" and #s > 0 then return s, "getsource" end
-    end
-    if type(getscriptbytecode) == "function" then
-        local ok, b = pcall(getscriptbytecode, inst)
-        if ok and type(b) == "string" and #b > 0 then
-            return "--[[ bytecode only: " .. tostring(#b) ..
-                " bytes — no decompiler on this executor; decode the bytecode locally ]]\n", "bytecode"
-        end
-    end
-    return nil, nil
-end
+local REWARD_KW = {
+    daily = {"daily", "reward", "login", "streak", "checkin"},
+    christmas = {"christmas", "xmas", "sleigh", "advent", "gift", "event"},
+}
 
-dump_sources = function()
-    if #scripts_found == 0 then
-        if LOG.on then
-            enqueue("ARCH", stamp() .. " | ARCH | SRC | - | - | (no script instances matched)")
-            pcall(flush_log)
-        end
-        return
-    end
-
-    local sw = make_writer(CFG.src_file)
-    sw.write("# ARCEUS SLEIGH SRC v5\n# generated: " .. now_str() ..
-        "\n# place_id : " .. tostring(game.PlaceId) .. "\n")
-
-    for _, inst in ipairs(scripts_found) do
-        local okp, path = pcall(path_of, inst)
-        local okc, cls = pcall(function() return inst.ClassName end)
-        local src, how = get_source(inst)
-        local bar = "-- " .. string.rep("=", 70)
-        local head = "\n" .. bar .. "\n-- " .. tostring(okc and cls or "Script") .. " : " ..
-            tostring(okp and path or "?") .. "\n-- via " .. tostring(how or "unavailable") ..
-            "\n" .. bar .. "\n"
-        if src then
-            if #src > CFG.src_limit then
-                src = src:sub(1, CFG.src_limit) .. "\n-- ...truncated...\n"
-            end
-            sw.write(head .. src .. "\n")
-            if LOG.on then
-                enqueue("ARCH", stamp() .. " | ARCH | SRC | " .. tostring(okp and path or "?") ..
-                    " | " .. tostring(how) .. " | (" .. tostring(#src) .. " chars)")
-            end
-        else
-            sw.write(head .. "-- [no source available on this executor]\n")
-            if LOG.on then
-                enqueue("ARCH", stamp() .. " | ARCH | SRC | " .. tostring(okp and path or "?") ..
-                    " | unavailable | (-)")
-            end
-        end
-        task.wait(0.05)
-    end
-    sw.finalize()
-    pcall(flush_log)
-end
-
---=============================================================================
--- start / stop
---=============================================================================
-local function start_logger()
-    if LOG.on then return end
-
-    LOG.queue = {}
-    LOG.counts = {}
-    LOG.remotes = {}
-    LOG.records = 0
-    LOG.t0 = os.clock()
-    LOG.on = true
-    LOG.writer = make_writer(LOG.file)
-
-    scripts_found = {}
-    script_set = setmetatable({}, { __mode = "k" })
-
-    local hdr = {}
-    hdr[#hdr + 1] = "# ARCEUS SLEIGH LOG v5"
-    hdr[#hdr + 1] = "# started  : " .. now_str()
-    hdr[#hdr + 1] = "# place_id : " .. tostring(game.PlaceId) .. "   job_id: " .. tostring(game.JobId)
-    hdr[#hdr + 1] = "# filter   : " .. table.concat(CFG.keywords, ", ")
-    hdr[#hdr + 1] = "# format   : time | TAG | Class | path | method | (args) [=> (ret)]"
-    hdr[#hdr + 1] = "# tags     : FIRE FireServer / INVOKE InvokeServer (=> return) / RECV OnClientEvent / PROMPT prompt trigger / ARCH discovered"
-    hdr[#hdr + 1] = "# note     : RECV catches OnClientEvent connections made AFTER script load; ARCH includes children of matched folders"
-    hdr[#hdr + 1] = "# ---"
-    LOG.writer.write(table.concat(hdr, "\n") .. "\n")
-
-    spawn_arch_scan(false)
-end
-
-local function stop_logger()
-    if not LOG.on then return end
-    LOG.on = false
-    flush_log()
-
-    local lines = {}
-    lines[#lines + 1] = "# ---"
-    local cparts = {}
-    for k, v in pairs(LOG.counts) do cparts[#cparts + 1] = k .. "=" .. v end
-    table.sort(cparts)
-    lines[#lines + 1] = "# summary : " .. (#cparts > 0 and table.concat(cparts, " ") or "no events")
-    local rc = 0
-    for _ in pairs(LOG.remotes) do rc = rc + 1 end
-    lines[#lines + 1] = "# remotes : " .. rc .. " matched paths in traffic"
-    lines[#lines + 1] = string.format("# stopped : %s (%.1fs)", now_str(), os.clock() - LOG.t0)
-    LOG.writer.write(table.concat(lines, "\n") .. "\n")
-    LOG.writer.finalize()
-
-    if LOG.flush_cb then pcall(LOG.flush_cb) end
-end
-
---=============================================================================
--- event recorder
---=============================================================================
-local function record_event(tag, inst, meth, args_pack, ret_pack)
-    if not LOG.on then return end
-    local okc, cls = pcall(function() return inst.ClassName end)
-    if not okc then cls = "?" end
-    local okp, path = pcall(path_of, inst)
-    if not okp then path = "?" end
-
-    local parts = {}
-    if args_pack then
-        for i = 1, args_pack.n or 0 do parts[i] = ser_arg(args_pack[i], 0) end
-    end
-
-    local line = stamp() .. " | " .. tag .. " | " .. cls .. " | " .. path ..
-        " | " .. meth .. " | (" .. table.concat(parts, ", ") .. ")"
-
-    if ret_pack and (ret_pack.n or 0) > 0 then
-        local rp = {}
-        for i = 1, ret_pack.n do rp[i] = ser_arg(ret_pack[i], 0) end
-        line = line .. " => (" .. table.concat(rp, ", ") .. ")"
-    end
-
-    enqueue(tag, line)
-    LOG.remotes[path] = true
-end
-
---=============================================================================
--- hooks
---=============================================================================
-local HOOKS = { installed = false, err = nil }
-local orig_namecall, orig_index
-local signal_map = setmetatable({}, { __mode = "k" })
-
-local function ncc(fn)
-    if type(newcclosure) == "function" then
-        local ok, r = pcall(newcclosure, fn)
-        if ok and type(r) == "function" then return r end
-    end
-    return fn
-end
-
-local function method_of()
-    if type(getnamecallmethod) == "function" then
-        local ok, m = pcall(getnamecallmethod)
-        if ok and type(m) == "string" then return m end
-    end
-    return nil
-end
-
-local function namecall_stub(self, ...)
-    local method = method_of()
-    if method == nil then return orig_namecall(self, ...) end
-
-    if method == "Connect" then
-        local remote = signal_map[self]
-        if remote then
-            local fn = ...
-            if type(fn) == "function" then
-                local wrapped = ncc(function(...)
-                    if LOG.on then
-                        pcall(record_event, "RECV", remote, "OnClientEvent", pack(...), nil)
+local function auto_reward_step(kind)
+    local kws = REWARD_KW[kind] or {}
+    local gui = player:FindFirstChild("PlayerGui")
+    if gui then
+        for _, b in ipairs(collect_buttons(gui, 1000)) do
+            if gui_visible(b) then
+                local t = lower(b.Text)
+                local scope = false
+                local cur = b
+                local guard = 0
+                while cur and cur ~= gui and guard < 10 do
+                    local nm = lower(cur.Name)
+                    for _, k in ipairs(kws) do
+                        if nm:find(k, 1, true) then scope = true break end
                     end
-                    return fn(...)
-                end)
-                return orig_namecall(self, wrapped)
-            end
-        end
-        return orig_namecall(self, ...)
-    end
-
-    if method == "FireServer" or method == "Fire" then
-        if LOG.on and typeof(self) == "Instance" then
-            local okt, t = pcall(is_target, self)
-            if okt and t then
-                pcall(record_event, "FIRE", self, method, pack(...), nil)
-            end
-        end
-        return orig_namecall(self, ...)
-    end
-
-    if method == "InvokeServer" or method == "Invoke" then
-        local results = pack(orig_namecall(self, ...))
-        if LOG.on and typeof(self) == "Instance" then
-            local okt, t = pcall(is_target, self)
-            if okt and t then
-                pcall(record_event, "INVOKE", self, method, pack(...), results)
-            end
-        end
-        return unpack_fn(results, 1, results.n)
-    end
-
-    return orig_namecall(self, ...)
-end
-
-local function index_stub(self, key)
-    local v = orig_index(self, key)
-    if key == "OnClientEvent" then
-        if typeof(v) == "RBXScriptSignal" and typeof(self) == "Instance" then
-            local okt, t = pcall(is_target, self)
-            if okt and t then
-                signal_map[v] = self
-            end
-        end
-    end
-    return v
-end
-
-local function install_hooks()
-    if HOOKS.installed then return true end
-
-    local mt = nil
-    if type(getrawmetatable) == "function" then
-        local ok, r = pcall(getrawmetatable, game)
-        if ok then mt = r end
-    end
-    if mt == nil then mt = getmetatable(game) end
-
-    if mt then
-        orig_namecall = mt.__namecall
-        orig_index = mt.__index
-        if type(orig_namecall) ~= "function" or type(orig_index) ~= "function" then
-            HOOKS.err = "metamethods missing"
-            return false
-        end
-        local okw = pcall(function()
-            if type(setreadonly) == "function" then pcall(setreadonly, mt, false) end
-            mt.__namecall = ncc(namecall_stub)
-            mt.__index = ncc(index_stub)
-            if type(setreadonly) == "function" then pcall(setreadonly, mt, true) end
-        end)
-        if not okw then
-            HOOKS.err = "metatable write failed"
-            return false
-        end
-        HOOKS.installed = true
-        return true
-    end
-
-    if type(hookmetamethod) == "function" then
-        local okn, on = pcall(hookmetamethod, game, "__namecall",
-            ncc(function(self, ...) return namecall_stub(self, ...) end))
-        local oki, oi = pcall(hookmetamethod, game, "__index",
-            ncc(function(self, k) return index_stub(self, k) end))
-        if okn and oki then
-            orig_namecall, orig_index = on, oi
-            HOOKS.installed = true
-            return true
-        end
-        HOOKS.err = "hookmetamethod failed"
-        return false
-    end
-
-    HOOKS.err = "no hook api"
-    return false
-end
-
-local function install_prompt_hooks()
-    if type(fireproximityprompt) == "function" then
-        local old_fpp = fireproximityprompt
-        local wrapped = ncc(function(prompt, ...)
-            if LOG.on and prompt ~= nil then
-                local okt, t = pcall(is_target, prompt)
-                if okt and t then
-                    local ok1, at = pcall(function() return prompt.ActionText end)
-                    local ok2, ot = pcall(function() return prompt.ObjectText end)
-                    local a = pack(ok1 and at or "", ok2 and ot or "")
-                    pcall(record_event, "PROMPT", prompt, "fireproximityprompt", a, nil)
+                    if scope then break end
+                    cur = cur.Parent
+                    guard = guard + 1
                 end
-            end
-            return old_fpp(prompt, ...)
-        end)
-        pcall(function() fireproximityprompt = wrapped end)
-    end
-
-    local okp, pps = pcall(function() return game:GetService("ProximityPromptService") end)
-    if okp and pps then
-        pcall(function()
-            pps.PromptTriggered:Connect(function(prompt, plr)
-                if not LOG.on or prompt == nil then return end
-                local okt, t = pcall(is_target, prompt)
-                if not (okt and t) then
-                    local par = prompt.Parent
-                    if par then
-                        local ok2, t2 = pcall(is_target, par)
-                        t = ok2 and t2
+                if not scope then
+                    for _, k in ipairs(kws) do
+                        if t:find(k, 1, true) then scope = true break end
                     end
                 end
-                if t then
-                    local ok1, at = pcall(function() return prompt.ActionText end)
-                    local ok2, ot = pcall(function() return prompt.ObjectText end)
-                    local a = pack(ok1 and at or "", ok2 and ot or "", plr and plr.Name or "?")
-                    pcall(record_event, "PROMPT", prompt, "Triggered", a, nil)
+                if scope then
+                    if t:find("claim", 1, true) or t:find("collect", 1, true) or t:find("redeem", 1, true) then
+                        if can_fire(b, 1.0) then simulate_click(b) end
+                    elseif t:find("daily", 1, true) or t:find("reward", 1, true)
+                        or t:find("christmas", 1, true) or t:find("event", 1, true) then
+                        if can_fire(b, 2.5) then simulate_click(b) end
+                    end
                 end
-            end)
-        end)
+            end
+        end
+    end
+
+    for _, p in ipairs(all_prompts()) do
+        local txt = prompt_text(p)
+        local pth = lower(path_of(p))
+        local scope = false
+        for _, k in ipairs(kws) do
+            if pth:find(k, 1, true) or txt:find(k, 1, true) then scope = true break end
+        end
+        if scope and (txt:find("claim", 1, true) or txt:find("collect", 1, true)) then
+            if can_fire(p, 1.2) then fire_interactable(p) end
+        end
+    end
+end
+
+local CONFIRM_WORDS = { "confirm", "yes", "confirm purchase", "confirm buy",
+    "confirm sell", "yes, buy", "yes, sell", "ok", "accept" }
+
+local function click_confirm_step()
+    local gui = player:FindFirstChild("PlayerGui")
+    if not gui then return end
+    for _, b in ipairs(collect_buttons(gui, 900)) do
+        if gui_visible(b) then
+            local t = lower(b.Text):match("^%s*(.-)%s*$")
+            for _, w in ipairs(CONFIRM_WORDS) do
+                if t == w then
+                    if can_fire(b, 0.7) then simulate_click(b) end
+                    break
+                end
+            end
+        end
     end
 end
 
 --=============================================================================
--- dashboard + floating logo (separate ScreenGui)
+-- console probes
+--=============================================================================
+local function print_shop_candidates()
+    refresh_discovery(true)
+    print("[ARC] ---- SHOP CANDIDATES ----")
+    print("[ARC] gun list: " .. #SHOPS.gun_list)
+    for i = 1, math.min(#SHOPS.gun_list, 30) do
+        local inst = SHOPS.gun_list[i]
+        print(string.format("  [GUN %d] %s (%s)", i, path_of(inst), inst.ClassName))
+    end
+    print("[ARC] sell list: " .. #SHOPS.sell_list)
+    for i = 1, math.min(#SHOPS.sell_list, 30) do
+        local inst = SHOPS.sell_list[i]
+        print(string.format("  [SELL %d] %s (%s)", i, path_of(inst), inst.ClassName))
+    end
+    print("[ARC] base list: " .. #SHOPS.base_list)
+    for i = 1, math.min(#SHOPS.base_list, 10) do
+        local inst = SHOPS.base_list[i]
+        print(string.format("  [BASE %d] %s (%s)", i, path_of(inst), inst.ClassName))
+    end
+end
+
+local function print_visible_buttons()
+    local gui = player:FindFirstChild("PlayerGui")
+    if not gui then print("[ARC] no PlayerGui") return end
+    local n = 0
+    for _, d in ipairs(gui:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Visible then
+            n = n + 1
+            if n <= 80 then
+                print(string.format("[ARC] BTN %d: %s | text=%q", n, path_of(d), tostring(d.Text)))
+            end
+        end
+    end
+    print("[ARC] visible buttons total: " .. n)
+end
+
+local function print_prompts()
+    local n = 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            n = n + 1
+            if n <= 80 then
+                print(string.format("[ARC] PROMPT %d: %s | %s", n, path_of(d), prompt_text(d)))
+            end
+        end
+    end
+    print("[ARC] prompts total: " .. n)
+end
+
+--=============================================================================
+-- dashboard library
 --=============================================================================
 local function make_dashboard(opts)
     opts = opts or {}
@@ -682,9 +825,7 @@ local function make_dashboard(opts)
 
     local accent = PALETTE[1]
     local targets = {}
-    local function reg(o, p)
-        targets[#targets + 1] = { obj = o, prop = p }
-    end
+    local function reg(o, p) targets[#targets + 1] = { obj = o, prop = p } end
 
     local function parent_candidates()
         local c = {}
@@ -705,7 +846,7 @@ local function make_dashboard(opts)
             local okcg, cg = pcall(function() return game:GetService("CoreGui") end)
             if okcg and cg then c[#c + 1] = cg end
         end
-        c[#c + 1] = Players.LocalPlayer:WaitForChild("PlayerGui")
+        c[#c + 1] = player:WaitForChild("PlayerGui")
         return c
     end
 
@@ -723,13 +864,13 @@ local function make_dashboard(opts)
         return g
     end
 
-    local gui = new_gui("ARC_LOG", 999999)
+    local gui = new_gui("ARC_MKT", 999999)
     local logo_gui = new_gui("ARC_LOGO", 1000000)
 
     local cam = workspace.CurrentCamera
     local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
-    local W = math.min(opts.width or 470, math.max(280, vp.X - 12))
-    local H = math.min(opts.height or 470, math.max(240, vp.Y - 12))
+    local W = math.min(opts.width or 500, math.max(280, vp.X - 12))
+    local H = math.min(opts.height or 560, math.max(240, vp.Y - 12))
 
     local root = Instance.new("Frame")
     root.Name = "Window"
@@ -760,7 +901,6 @@ local function make_dashboard(opts)
     header.Parent = root
 
     local line = Instance.new("Frame")
-    line.Name = "AccentLine"
     line.Size = UDim2.new(1, 0, 0, 2)
     line.BackgroundColor3 = accent
     line.BorderSizePixel = 0
@@ -782,7 +922,7 @@ local function make_dashboard(opts)
     sub.Size = UDim2.new(1, -60, 0, 14)
     sub.Position = UDim2.new(0, 14, 0, 26)
     sub.BackgroundTransparency = 1
-    sub.Text = opts.subtitle or "dashboard"
+    sub.Text = opts.subtitle or ""
     sub.TextColor3 = MUTED
     sub.Font = Enum.Font.Gotham
     sub.TextSize = 10
@@ -805,6 +945,33 @@ local function make_dashboard(opts)
     mc.CornerRadius = UDim.new(0, 8)
     mc.Parent = min_btn
 
+    local tabbar = Instance.new("Frame")
+    tabbar.Name = "Tabs"
+    tabbar.Size = UDim2.new(1, 0, 0, 34)
+    tabbar.Position = UDim2.new(0, 0, 0, 46)
+    tabbar.BackgroundColor3 = PANEL
+    tabbar.BackgroundTransparency = 0.4
+    tabbar.BorderSizePixel = 0
+    tabbar.Parent = root
+
+    local tablist = Instance.new("UIListLayout")
+    tablist.FillDirection = Enum.FillDirection.Horizontal
+    tablist.Padding = UDim.new(0, 4)
+    tablist.VerticalAlignment = Enum.VerticalAlignment.Center
+    tablist.SortOrder = Enum.SortOrder.LayoutOrder
+    tablist.Parent = tabbar
+
+    local tabpad = Instance.new("UIPadding")
+    tabpad.PaddingLeft = UDim.new(0, 8)
+    tabpad.Parent = tabbar
+
+    local content = Instance.new("Frame")
+    content.Name = "Content"
+    content.Size = UDim2.new(1, 0, 1, -80)
+    content.Position = UDim2.new(0, 0, 0, 80)
+    content.BackgroundTransparency = 1
+    content.Parent = root
+
     local grip = Instance.new("TextButton")
     grip.Name = "Resize"
     grip.Size = UDim2.fromOffset(22, 22)
@@ -817,31 +984,73 @@ local function make_dashboard(opts)
     grip.AutoButtonColor = false
     grip.Parent = root
 
-    local content = Instance.new("ScrollingFrame")
-    content.Name = "Content"
-    content.Size = UDim2.new(1, 0, 1, -46)
-    content.Position = UDim2.new(0, 0, 0, 46)
-    content.BackgroundTransparency = 1
-    content.BorderSizePixel = 0
-    content.ScrollBarThickness = 3
-    content.ScrollBarImageColor3 = accent
-    content.CanvasSize = UDim2.new(0, 0, 0, 0)
-    content.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    content.Parent = root
+    local pages = {}
+    local tab_buttons = {}
 
-    local cl = Instance.new("UIListLayout")
-    cl.Padding = UDim.new(0, 8)
-    cl.SortOrder = Enum.SortOrder.LayoutOrder
-    cl.Parent = content
+    local function show_page(page)
+        for _, p in ipairs(pages) do
+            p.Visible = (p == page)
+        end
+        for _, tb in ipairs(tab_buttons) do
+            local active = (tb.page == page)
+            tb.btn.TextColor3 = active and accent or MUTED
+            tb.btn.BackgroundTransparency = active and 0.15 or 0.45
+        end
+    end
 
-    local cp = Instance.new("UIPadding")
-    cp.PaddingLeft = UDim.new(0, 10)
-    cp.PaddingRight = UDim.new(0, 10)
-    cp.PaddingTop = UDim.new(0, 10)
-    cp.PaddingBottom = UDim.new(0, 12)
-    cp.Parent = content
+    local function add_page(name)
+        local page = Instance.new("ScrollingFrame")
+        page.Name = "Page_" .. tostring(name)
+        page.Size = UDim2.new(1, 0, 1, 0)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 3
+        page.ScrollBarImageColor3 = accent
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = false
+        page.Parent = content
 
-    local function add_label(text, height)
+        local lay = Instance.new("UIListLayout")
+        lay.Padding = UDim.new(0, 6)
+        lay.SortOrder = Enum.SortOrder.LayoutOrder
+        lay.Parent = page
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 10)
+        pad.PaddingRight = UDim.new(0, 10)
+        pad.PaddingTop = UDim.new(0, 8)
+        pad.PaddingBottom = UDim.new(0, 12)
+        pad.Parent = page
+
+        local tb = Instance.new("TextButton")
+        tb.Name = "Tab_" .. tostring(name)
+        tb.Size = UDim2.fromOffset(90, 26)
+        tb.BackgroundColor3 = PANEL
+        tb.BackgroundTransparency = 0.45
+        tb.BorderSizePixel = 0
+        tb.Text = string.upper(tostring(name))
+        tb.TextColor3 = MUTED
+        tb.Font = Enum.Font.GothamBold
+        tb.TextSize = 10
+        tb.AutoButtonColor = false
+        tb.Parent = tabbar
+        local tbc = Instance.new("UICorner")
+        tbc.CornerRadius = UDim.new(0, 8)
+        tbc.Parent = tb
+
+        tb.MouseButton1Click:Connect(function()
+            show_page(page)
+        end)
+
+        pages[#pages + 1] = page
+        tab_buttons[#tab_buttons + 1] = { btn = tb, page = page }
+
+        if #pages == 1 then show_page(page) end
+        return page
+    end
+
+    local function add_label(page, text, height)
         local lbl = Instance.new("TextLabel")
         lbl.Size = UDim2.new(1, -4, 0, height or 20)
         lbl.BackgroundTransparency = 1
@@ -853,33 +1062,30 @@ local function make_dashboard(opts)
         lbl.TextXAlignment = Enum.TextXAlignment.Left
         lbl.TextYAlignment = Enum.TextYAlignment.Top
         lbl.RichText = true
-        lbl.Parent = content
+        lbl.Parent = page
         return lbl
     end
 
-    local function add_button(text, callback)
+    local function add_button(page, text, callback)
         local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(1, -4, 0, 40)
+        btn.Size = UDim2.new(1, -4, 0, 38)
         btn.BackgroundColor3 = ROW
         btn.BorderSizePixel = 0
         btn.Text = text
         btn.TextColor3 = TXT
         btn.Font = Enum.Font.GothamBold
-        btn.TextSize = 13
+        btn.TextSize = 12
         btn.AutoButtonColor = true
-        btn.Parent = content
-
+        btn.Parent = page
         local c = Instance.new("UICorner")
         c.CornerRadius = UDim.new(0, 10)
         c.Parent = btn
-
         local s = Instance.new("UIStroke")
         s.Thickness = 1
         s.Color = accent
         s.Transparency = 0.55
         s.Parent = btn
         reg(s, "Color")
-
         btn.MouseButton1Click:Connect(function()
             if callback then
                 local ok, err = pcall(callback)
@@ -889,7 +1095,193 @@ local function make_dashboard(opts)
         return btn
     end
 
-    -- floating logo (separate gui)
+    local function add_toggle(page, text, default, callback)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -4, 0, 38)
+        row.BackgroundColor3 = ROW
+        row.BorderSizePixel = 0
+        row.Parent = page
+        local rcc = Instance.new("UICorner")
+        rcc.CornerRadius = UDim.new(0, 8)
+        rcc.Parent = row
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -76, 1, 0)
+        lbl.Position = UDim2.new(0, 12, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text
+        lbl.TextColor3 = TXT
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.Parent = row
+
+        local value = default and true or false
+        local sw = Instance.new("TextButton")
+        sw.Size = UDim2.fromOffset(52, 24)
+        sw.Position = UDim2.new(1, -62, 0.5, -12)
+        sw.BorderSizePixel = 0
+        sw.Text = value and "ON" or "OFF"
+        sw.TextColor3 = Color3.fromRGB(255, 255, 255)
+        sw.Font = Enum.Font.GothamBold
+        sw.TextSize = 11
+        sw.AutoButtonColor = false
+        sw.BackgroundColor3 = value and accent or Color3.fromRGB(48, 52, 68)
+        sw.Parent = row
+        local swc = Instance.new("UICorner")
+        swc.CornerRadius = UDim.new(0, 12)
+        swc.Parent = sw
+
+        local function set_value(v)
+            value = v and true or false
+            sw.Text = value and "ON" or "OFF"
+            TweenService:Create(sw, TweenInfo.new(0.18), {
+                BackgroundColor3 = value and accent or Color3.fromRGB(48, 52, 68),
+            }):Play()
+            if callback then
+                local ok, err = pcall(callback, value)
+                if not ok then warn("[ARC] " .. tostring(err)) end
+            end
+        end
+
+        sw.MouseButton1Click:Connect(function()
+            set_value(not value)
+        end)
+
+        return { set = set_value, get = function() return value end, row = row }
+    end
+
+    local function add_input(page, placeholder, default, callback)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(1, -4, 0, 34)
+        box.BackgroundColor3 = ROW
+        box.BorderSizePixel = 0
+        box.PlaceholderText = placeholder
+        box.Text = default or ""
+        box.TextColor3 = TXT
+        box.PlaceholderColor3 = MUTED
+        box.Font = Enum.Font.Gotham
+        box.TextSize = 12
+        box.ClearTextOnFocus = false
+        box.Parent = page
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 8)
+        c.Parent = box
+        local s = Instance.new("UIStroke")
+        s.Thickness = 1
+        s.Color = accent
+        s.Transparency = 0.65
+        s.Parent = box
+        reg(s, "Color")
+        box.FocusLost:Connect(function()
+            if callback then
+                local ok, err = pcall(callback, box.Text)
+                if not ok then warn("[ARC] " .. tostring(err)) end
+            end
+        end)
+        return box
+    end
+
+    -- rarity drop-down bar -------------------------------------------------
+    local function add_dropdown(page, label_text, values, default_index, callback)
+        local holder = Instance.new("Frame")
+        holder.Size = UDim2.new(1, -4, 0, 0)
+        holder.AutomaticSize = Enum.AutomaticSize.Y
+        holder.BackgroundTransparency = 1
+        holder.Parent = page
+
+        local hlay = Instance.new("UIListLayout")
+        hlay.Padding = UDim.new(0, 4)
+        hlay.SortOrder = Enum.SortOrder.LayoutOrder
+        hlay.Parent = holder
+
+        local idx = math.clamp(default_index or 1, 1, #values)
+        local expanded = false
+
+        local bar = Instance.new("TextButton")
+        bar.Size = UDim2.new(1, 0, 0, 38)
+        bar.BackgroundColor3 = ROW
+        bar.BorderSizePixel = 0
+        bar.Text = label_text .. ":  " .. string.upper(values[idx]) .. "   ▼"
+        bar.TextColor3 = TXT
+        bar.Font = Enum.Font.GothamBold
+        bar.TextSize = 12
+        bar.AutoButtonColor = true
+        bar.Parent = holder
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(0, 8)
+        bc.Parent = bar
+        local bs = Instance.new("UIStroke")
+        bs.Thickness = 1
+        bs.Color = accent
+        bs.Transparency = 0.55
+        bs.Parent = bar
+        reg(bs, "Color")
+
+        local list = Instance.new("Frame")
+        list.Size = UDim2.new(1, 0, 0, 0)
+        list.AutomaticSize = Enum.AutomaticSize.Y
+        list.BackgroundColor3 = PANEL
+        list.BorderSizePixel = 0
+        list.Visible = false
+        list.Parent = holder
+        local lc2 = Instance.new("UICorner")
+        lc2.CornerRadius = UDim.new(0, 8)
+        lc2.Parent = list
+        local ll = Instance.new("UIListLayout")
+        ll.Padding = UDim.new(0, 3)
+        ll.Parent = list
+        local lp = Instance.new("UIPadding")
+        lp.PaddingLeft = UDim.new(0, 6)
+        lp.PaddingRight = UDim.new(0, 6)
+        lp.PaddingTop = UDim.new(0, 6)
+        lp.PaddingBottom = UDim.new(0, 6)
+        lp.Parent = list
+
+        for i, val in ipairs(values) do
+            local ob = Instance.new("TextButton")
+            ob.Size = UDim2.new(1, 0, 0, 30)
+            ob.BackgroundColor3 = ROW
+            ob.BorderSizePixel = 0
+            ob.Text = string.upper(val)
+            ob.TextColor3 = TXT
+            ob.Font = Enum.Font.Gotham
+            ob.TextSize = 11
+            ob.AutoButtonColor = true
+            ob.Parent = list
+            local oc = Instance.new("UICorner")
+            oc.CornerRadius = UDim.new(0, 6)
+            oc.Parent = ob
+            ob.MouseButton1Click:Connect(function()
+                idx = i
+                bar.Text = label_text .. ":  " .. string.upper(val) .. "   ▼"
+                expanded = false
+                list.Visible = false
+                if callback then pcall(callback, val) end
+            end)
+        end
+
+        bar.MouseButton1Click:Connect(function()
+            expanded = not expanded
+            list.Visible = expanded
+        end)
+
+        return {
+            get = function() return values[idx] end,
+            set = function(v)
+                for i, val in ipairs(values) do
+                    if val == v then
+                        idx = i
+                        bar.Text = label_text .. ":  " .. string.upper(val) .. "   ▼"
+                        break
+                    end
+                end
+            end,
+        }
+    end
+
+    -- floating logo (separate ScreenGui, draggable anywhere) ---------------
     local logo = Instance.new("TextButton")
     logo.Name = "ArcLogo"
     logo.Size = UDim2.fromOffset(56, 56)
@@ -1058,82 +1450,242 @@ local function make_dashboard(opts)
         root = root,
         logo_gui = logo_gui,
         logo = logo,
+        add_page = add_page,
+        show_page = show_page,
         label = add_label,
         button = add_button,
+        toggle = add_toggle,
+        input = add_input,
+        dropdown = add_dropdown,
     }
 end
 
 --=============================================================================
--- boot
+-- UI WIRING
 --=============================================================================
-install_hooks()
-install_prompt_hooks()
-
 local dash = make_dashboard({
-    title = "ARCEUS // SLEIGH LOG",
-    subtitle = "v5 traffic + client source",
-    width = 470,
-    height = 470,
+    title = "ARCEUS // MARKETPLACE",
+    subtitle = "sleigh run cheat build v2",
+    width = 500,
+    height = 560,
 })
 
-dash.label("tap the 💠 logo to hide/show · drag logo anywhere · STOP flushes the file", 18)
-dash.label("<b>LOG</b>  /storage/emulated/0/Arceus X/Workspace/" .. CFG.file, 30)
-dash.label("<b>SRC</b>  /storage/emulated/0/Arceus X/Workspace/" .. CFG.src_file, 30)
-dash.label("<b>FILTER</b>  " .. table.concat(CFG.keywords, ", ") ..
-    "  (name or ancestor; children of matches included)", 30)
+-- GUN SHOP ------------------------------------------------------------------
+local page_gun = dash.add_page("GUN SHOP")
+local gun_status = dash.label(page_gun, "", 62)
 
-local status_lbl = dash.label(
-    "idle — hooks: " .. (HOOKS.installed and "active" or ("FAILED (" .. tostring(HOOKS.err) .. ")")), 86)
-
-dash.button("START LOG", function()
-    if LOG.on then
-        status_lbl.Text = "already logging"
-        return
-    end
-    start_logger()
-    status_lbl.Text = "logging ... play a sleigh run now"
+dash.toggle(page_gun, "AUTO GUN SHOP  (teleport + buy affordable)", false, function(v)
+    state.auto_gun = v
+    if v then TP_CD.gun = 0 end
 end)
 
-dash.button("STOP LOG", function()
-    if not LOG.on then
-        status_lbl.Text = "not logging"
-        return
-    end
-    stop_logger()
+dash.label(page_gun,
+    "ON -> auto warp to the gun shopkeeper, then fires buy prompts / buy buttons whenever price <= your money. Unknown price = attempted.",
+    44)
+
+-- SELL SHOP -----------------------------------------------------------------
+local page_sell = dash.add_page("SELL SHOP")
+local sell_status = dash.label(page_sell, "", 62)
+
+dash.toggle(page_sell, "AUTO SELL SHOP  (teleport + sell below rarity)", false, function(v)
+    state.auto_sell = v
+    if v then TP_CD.sell = 0 end
 end)
 
-dash.button("DUMP CLIENT SRC", function()
-    if scan_running then
-        status_lbl.Text = "scan already running"
-        return
-    end
-    status_lbl.Text = "scanning for sleigh scripts ..."
-    spawn_arch_scan(true)
+dash.label(page_sell, "<b>RARITY TO SELL</b> — pets BELOW this get sold. Tap the bar to pick.", 18)
+dash.dropdown(page_sell, "SELL BELOW", RARITIES, RARITY_RANK["Mythic"], function(v)
+    state.sell_below = v
 end)
 
-LOG.flush_cb = function()
-    local c = {}
-    for k, v in pairs(LOG.counts) do c[#c + 1] = k .. "=" .. v end
-    table.sort(c)
-    local rc = 0
-    for _ in pairs(LOG.remotes) do rc = rc + 1 end
-    status_lbl.Text = string.format("%s · %d lines · %.1f KB · remotes %d\n%s",
-        LOG.on and "live" or "stopped", LOG.records,
-        (LOG.writer and LOG.writer.bytes or 0) / 1024, rc,
-        #c > 0 and table.concat(c, " ") or "no events")
-end
+dash.label(page_sell,
+    "ON -> auto warp to the sell shopkeeper, then clicks sell buttons / fires sell prompts whose pet rarity is strictly below the picked rarity.",
+    40)
+
+-- BASE ----------------------------------------------------------------------
+local page_base = dash.add_page("BASE")
+local base_status = dash.label(page_base, "", 62)
+
+dash.toggle(page_base, "AUTO BASE  (teleport + place pets above rarity)", false, function(v)
+    state.auto_base = v
+    if v then TP_CD.base = 0 end
+end)
+
+dash.label(page_base, "<b>RARITY TO PLACE</b> — pets ABOVE this get placed at base center. Tap the bar to pick.", 18)
+dash.dropdown(page_base, "PLACE ABOVE", RARITIES, RARITY_RANK["Mythic"], function(v)
+    state.base_above = v
+end)
+
+dash.label(page_base,
+    "ON -> auto warp to the middle of your base, then clicks place/drop buttons or fires place prompts whose pet rarity is strictly above the picked rarity.",
+    40)
+
+-- REWARD --------------------------------------------------------------------
+local page_reward = dash.add_page("REWARD")
+local reward_status = dash.label(page_reward, "", 30)
+
+dash.toggle(page_reward, "AUTO CLAIM DAILY REWARDS", false, function(v)
+    state.auto_daily = v
+end)
+
+dash.button(page_reward, "CLAIM DAILY NOW (3 passes)", function()
+    task.spawn(function()
+        for i = 1, 3 do
+            auto_reward_step("daily")
+            task.wait(0.4)
+        end
+    end)
+end)
+
+dash.toggle(page_reward, "AUTO CLAIM CHRISTMAS REWARDS", false, function(v)
+    state.auto_xmas = v
+end)
+
+dash.button(page_reward, "CLAIM CHRISTMAS NOW (3 passes)", function()
+    task.spawn(function()
+        for i = 1, 3 do
+            auto_reward_step("christmas")
+            task.wait(0.4)
+        end
+    end)
+end)
+
+dash.button(page_reward, "CLAIM ALL NOW (daily + christmas)", function()
+    task.spawn(function()
+        for i = 1, 3 do
+            auto_reward_step("daily")
+            auto_reward_step("christmas")
+            task.wait(0.4)
+        end
+    end)
+end)
+
+dash.label(page_reward,
+    "Scans PlayerGui for claim/collect buttons inside daily/reward and christmas scopes, plus world prompts. One-shot buttons for testing.",
+    36)
+
+-- TUNER ---------------------------------------------------------------------
+local page_tune = dash.add_page("TUNER")
+local tune_status = dash.label(page_tune, "", 44)
+
+local gun_path_box = dash.input(page_tune, "gun anchor path (e.g. Workspace/Map/GunShop)", "", nil)
+dash.button(page_tune, "SET GUN SHOP ANCHOR", function()
+    local inst = resolve_path(gun_path_box.Text)
+    if inst then
+        SHOPS.manual_gun = inst
+        SHOPS.gun = inst
+        state.tune_note = "gun anchor: " .. path_of(inst)
+        state.tune_note_at = os.clock()
+    else
+        state.tune_note = "path not found: " .. tostring(gun_path_box.Text)
+        state.tune_note_at = os.clock()
+    end
+end)
+
+local sell_path_box = dash.input(page_tune, "sell anchor path", "", nil)
+dash.button(page_tune, "SET SELL SHOP ANCHOR", function()
+    local inst = resolve_path(sell_path_box.Text)
+    if inst then
+        SHOPS.manual_sell = inst
+        SHOPS.sell = inst
+        state.tune_note = "sell anchor: " .. path_of(inst)
+        state.tune_note_at = os.clock()
+    else
+        state.tune_note = "path not found: " .. tostring(sell_path_box.Text)
+        state.tune_note_at = os.clock()
+    end
+end)
+
+local base_path_box = dash.input(page_tune, "base anchor path", "", nil)
+dash.button(page_tune, "SET BASE ANCHOR", function()
+    local inst = resolve_path(base_path_box.Text)
+    if inst then
+        SHOPS.manual_base = inst
+        SHOPS.base = inst
+        state.tune_note = "base anchor: " .. path_of(inst)
+        state.tune_note_at = os.clock()
+    else
+        state.tune_note = "path not found: " .. tostring(base_path_box.Text)
+        state.tune_note_at = os.clock()
+    end
+end)
+
+dash.button(page_tune, "LIST SHOP CANDIDATES -> CONSOLE", function()
+    print_shop_candidates()
+end)
+
+dash.button(page_tune, "PROBE VISIBLE GUI BUTTONS -> CONSOLE", function()
+    print_visible_buttons()
+end)
+
+dash.button(page_tune, "PROBE PROMPTS -> CONSOLE", function()
+    print_prompts()
+end)
+
+dash.label(page_tune,
+    "Diagnostics only — anchors are auto-discovered every 4s. Use manual anchors when the auto pick is wrong.",
+    30)
+
+--=============================================================================
+-- loops
+--=============================================================================
+task.spawn(function()
+    while true do
+        task.wait(0.35)
+        pcall(refresh_discovery)
+        if state.auto_gun then pcall(step_auto_gun) end
+        if state.auto_sell then pcall(step_auto_sell) end
+        if state.auto_base then pcall(step_auto_base) end
+        if state.auto_daily then pcall(auto_reward_step, "daily") end
+        if state.auto_xmas then pcall(auto_reward_step, "christmas") end
+        if state.auto_gun or state.auto_sell or state.auto_base then pcall(click_confirm_step) end
+    end
+end)
 
 task.spawn(function()
     while true do
-        task.wait(0.5)
-        if LOG.on then
-            pcall(flush_log)
-            if LOG.writer and LOG.writer.bytes > CFG.soft_cap_mb * 1024 * 1024 then
-                pcall(stop_logger)
+        task.wait(0.45)
+        pcall(function()
+            local money = get_money()
+
+            local gun_keeper = SHOPS.gun and shop_keeper_anchor(SHOPS.gun)
+            local gun_pos = get_pos(gun_keeper)
+            gun_status.Text = string.format(
+                "gun shop: %s\nkeeper dist: %s · money: %s\nauto: %s",
+                SHOPS.gun and path_of(SHOPS.gun) or "not found — set in TUNER",
+                gun_pos and string.format("%.0f", dist_to_pos(gun_pos)) or "?",
+                money and tostring(money) or "?",
+                state.auto_gun and "ON — warping/buying" or "OFF")
+
+            local sell_keeper = SHOPS.sell and shop_keeper_anchor(SHOPS.sell)
+            local sell_pos = get_pos(sell_keeper)
+            sell_status.Text = string.format(
+                "sell shop: %s\nkeeper dist: %s · will sell rank < %s\nauto: %s",
+                SHOPS.sell and path_of(SHOPS.sell) or "not found — set in TUNER",
+                sell_pos and string.format("%.0f", dist_to_pos(sell_pos)) or "?",
+                state.sell_below,
+                state.auto_sell and "ON — warping/selling" or "OFF")
+
+            local bpos = SHOPS.base and base_center(SHOPS.base)
+            base_status.Text = string.format(
+                "base: %s\ncenter dist: %s · will place rank > %s\nauto: %s",
+                SHOPS.base and path_of(SHOPS.base) or "not found — set in TUNER",
+                bpos and string.format("%.0f", dist_to_pos(bpos)) or "?",
+                state.base_above,
+                state.auto_base and "ON — warping/placing" or "OFF")
+
+            reward_status.Text = string.format("daily: %s · christmas: %s",
+                state.auto_daily and "ON" or "OFF", state.auto_xmas and "ON" or "OFF")
+
+            if state.tune_note_at and os.clock() - state.tune_note_at < 4 and state.tune_note ~= "" then
+                tune_status.Text = state.tune_note
+            else
+                tune_status.Text = string.format("gun: %s\nsell: %s\nbase: %s",
+                    SHOPS.gun and path_of(SHOPS.gun) or "-",
+                    SHOPS.sell and path_of(SHOPS.sell) or "-",
+                    SHOPS.base and path_of(SHOPS.base) or "-")
             end
-        end
+        end)
     end
 end)
 
-print("[ARC] sleigh logger v5 ready — hooks " ..
-    (HOOKS.installed and "active" or ("FAILED: " .. tostring(HOOKS.err))))
+print("[ARC] marketplace cheat v2 ready — GUN SHOP / SELL SHOP / BASE / REWARD / TUNER")
