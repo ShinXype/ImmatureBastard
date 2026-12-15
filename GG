@@ -1,151 +1,1618 @@
--- // SleighRun Auto-Win Framework
--- Language: Luau | Target: Roblox Client | Runtime: Sleigh Run Event
+--[[
+    ARCEUS SUITE  ::  target replicator + dumper + cheat builder + dashboard
+    executor : Arceus X (Android) / syn-compatible
+    output   : /storage/emulated/0/Arceus X/Workspace/arceus_dump_###.txt
+    flow     : DUMP ALL -> ANALYZE DUMP -> confirm sa SCAN -> GENERATE -> RUN
+]]
 
-local SleighRun = {}
-SleighRun.__index = SleighRun
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
 
--- Priority table derived from dump analysis
-SleighRun.PET_PRIORITY = {
-    ["Rainbow"] = 100,
-    ["Ruby"]    = 75,
-    ["Gold"]    = 50,
-    ["Silver"]  = 25,
-    [""]        = 1  -- Base/Normal
+local DUMP_CFG = {
+    chunk_limit = 235 * 1024,
+    prefix = "arceus_dump",
+    manifest = "arceus_dump_manifest.json",
+    yield_every = 350,
 }
 
-SleighRun.SIZE_MULTIPLIER = {
-    [10] = 4,  -- Huge
-    [5]  = 3,  -- Large
-    [3]  = 2,  -- Normal
-    [2]  = 1.5,-- Small
-    [1]  = 1   -- Tiny
-}
-
-function SleighRun.new()
-    local self = setmetatable({}, SleighRun)
-    self.ActiveModule = nil
-    self.TargetPet = nil
-    return self
+--=============================================================================
+-- util
+--=============================================================================
+local function now_str()
+    local ok, s = pcall(function()
+        return DateTime.now():FormatLocalTime("YYYY-MM-DD HH:MM:SS", "en-us")
+    end)
+    if ok and type(s) == "string" then return s end
+    return tostring(os.time())
 end
 
--- Parse pet string format: "ID|Name|Mutation|Size|Income"
-function SleighRun:ParsePet(petString)
-    local parts = string.split(petString, "|")
-    if #parts < 4 then return nil end
-    
-    return {
-        Id = tonumber(parts[1]),
-        Name = parts[2],
-        Mutation = parts[3] or "",
-        Size = tonumber(parts[4]) or 1,
-        Income = tonumber(parts[5]) or 0
-    }
+local function file_exists(name)
+    if type(isfile) == "function" then
+        local ok, r = pcall(isfile, name)
+        if ok then return r end
+    end
+    local ok, r = pcall(readfile, name)
+    return ok and type(r) == "string"
 end
 
--- Score a pet for targeting priority
-function SleighRun:ScorePet(petData)
-    if not petData then return 0 end
-    local mutationScore = self.PET_PRIORITY[petData.Mutation] or 1
-    local sizeScore = self.SIZE_MULTIPLIER[petData.Size] or 1
-    return mutationScore * sizeScore * (petData.Income / 1000000) -- Normalize income
+local function esc(s)
+    s = tostring(s)
+    if #s > 80 then s = s:sub(1, 80) end
+    s = s:gsub("%%", "%%25")
+    s = s:gsub("\t", "%%09")
+    s = s:gsub("\n", "%%0A")
+    s = s:gsub("\r", "%%0D")
+    s = s:gsub(";", "%%3B")
+    return s
 end
 
--- Detect active Sleigh Run minigame module
-function SleighRun:DetectActiveGame()
-    local clientEvents = game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts", true)
-    if not clientEvents then return nil end
-    
-    local sleighFolder = clientEvents:FindFirstChild("Client", true)
-        and clientEvents.Client:FindFirstChild("Events", true)
-        and clientEvents.Client.Events:FindFirstChild("SleighRun")
-    
-    if not sleighFolder then return nil end
-    
-    -- Check which submodule is currently loaded/active
-    for _, module in ipairs(sleighFolder:GetChildren()) do
-        if module:IsA("ModuleScript") and module:GetAttribute("Active") == true then
-            return module.Name
+local function unesc(s)
+    s = tostring(s or "")
+    s = s:gsub("%%3B", ";")
+    s = s:gsub("%%0D", "\r")
+    s = s:gsub("%%0A", "\n")
+    s = s:gsub("%%09", "\t")
+    s = s:gsub("%%25", "%")
+    return s
+end
+
+local function fmt_num(n)
+    if n ~= n or n == math.huge or n == -math.huge then return "0" end
+    local s = string.format("%.3f", n)
+    s = s:gsub("(%.%d-)0+$", "%1")
+    if s:sub(-1) == "." then s = s:sub(1, -2) end
+    return s
+end
+
+local function ser(v)
+    local t = typeof(v)
+    if t == "number" then
+        return fmt_num(v)
+    elseif t == "boolean" then
+        return v and "1" or "0"
+    elseif t == "string" then
+        return esc(v)
+    elseif t == "Vector3" then
+        return fmt_num(v.X) .. "," .. fmt_num(v.Y) .. "," .. fmt_num(v.Z)
+    elseif t == "Vector2" then
+        return fmt_num(v.X) .. "," .. fmt_num(v.Y)
+    elseif t == "Color3" then
+        return string.format("%d,%d,%d", math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
+    elseif t == "EnumItem" then
+        return v.Name
+    elseif t == "Instance" then
+        return v.ClassName .. ":" .. esc(v.Name)
+    elseif t == "CFrame" then
+        local p = v.Position
+        return fmt_num(p.X) .. "," .. fmt_num(p.Y) .. "," .. fmt_num(p.Z)
+    elseif t == "UDim2" then
+        return fmt_num(v.X.Offset) .. "," .. fmt_num(v.Y.Offset)
+    end
+    return t
+end
+
+--=============================================================================
+-- dump (replicator)
+--=============================================================================
+local ZERO3 = Vector3.new(0, 0, 0)
+
+local function build_props(inst)
+    local out = {}
+    local function add(k, v, def)
+        if v == nil then return end
+        if def ~= nil and v == def then return end
+        out[#out + 1] = k .. "=" .. ser(v)
+    end
+
+    if inst:IsA("BasePart") then
+        add("P", inst.Position, ZERO3)
+        add("S", inst.Size)
+        add("A", inst.Anchored, false)
+        add("C", inst.CanCollide, true)
+        add("T", inst.Transparency, 0)
+        add("M", inst.Material, Enum.Material.Plastic)
+        if inst:IsA("Part") then
+            local ok, sh = pcall(function() return inst.Shape end)
+            if ok then add("SH", sh, Enum.PartType.Block) end
         end
     end
-    
-    -- Fallback: check ReplicatedStorage config for current game state
-    local config = game:GetService("ReplicatedStorage"):FindFirstChild("Shared", true)
-        and game.ReplicatedStorage.Shared:FindFirstChild("Events", true)
-        and game.ReplicatedStorage.Shared.Events:FindFirstChild("SleighRun", true)
-        and game.ReplicatedStorage.Shared.Events.SleighRun:FindFirstChild("GamesConfig")
-    
-    if config and config:IsA("ModuleScript") then
-        local ok, cfg = pcall(require, config)
-        if ok and cfg.CurrentGame then
-            return cfg.CurrentGame
-        end
+    if inst:IsA("Humanoid") then
+        add("HP", inst.Health)
+        add("MH", inst.MaxHealth)
+        add("WS", inst.WalkSpeed)
+        add("JP", inst.JumpPower)
+        local ok, jh = pcall(function() return inst.JumpHeight end)
+        if ok then add("JH", jh) end
     end
-    
-    return nil
+    if inst:IsA("ValueBase") then
+        add("V", inst.Value)
+    end
+    if inst:IsA("Tool") then
+        add("RH", inst.RequiresHandle, true)
+        add("CD", inst.CanBeDropped, true)
+    end
+    if inst:IsA("ProximityPrompt") then
+        add("AT", inst.ActionText)
+        add("OD", inst.ObjectText)
+        add("HD", inst.HoldDuration, 0)
+        add("MD", inst.MaxActivationDistance)
+        add("EN", inst.Enabled, true)
+    end
+    if inst:IsA("ClickDetector") then
+        add("MD", inst.MaxActivationDistance)
+    end
+    if inst:IsA("BaseScript") then
+        add("DIS", inst.Disabled, false)
+    end
+
+    return table.concat(out, ";")
 end
 
--- Main auto-target loop
-function SleighRun:AutoWin(targetMutation)
-    targetMutation = targetMutation or "Rainbow"
-    
-    while task.wait(0.1) do
-        local activeGame = self:DetectActiveGame()
-        if not activeGame then continue end
-        
-        -- Scan workspace for spawned pets/animals during event
-        local bestTarget = nil
-        local bestScore = 0
-        
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("Model") and obj:FindFirstChild("HumanoidRootPart") then
-                local petAttr = obj:GetAttribute("PetData") or obj:GetAttribute("AnimalData")
-                if petAttr then
-                    local pet = self:ParsePet(tostring(petAttr))
-                    local score = self:ScorePet(pet)
-                    
-                    if score > bestScore and (not targetMutation or pet.Mutation == targetMutation) then
-                        bestScore = score
-                        bestTarget = obj
+local function build_props_safe(inst)
+    local ok, res = pcall(build_props, inst)
+    if ok and type(res) == "string" then return res end
+    return ""
+end
+
+local function should_skip(inst)
+    local cls = inst.ClassName
+    if cls == "CoreGui" or cls == "Stats" or cls == "VirtualUser" or cls == "Selection" then return true end
+    if cls == "PlayerGui" then return true end
+    if cls == "Camera" then return true end
+    return false
+end
+
+local function run_dump(opts, on_progress)
+    opts = opts or {}
+    local chunk_limit = opts.chunk_limit or 235 * 1024
+    local prefix = opts.prefix or "arceus_dump"
+    local manifest_name = opts.manifest or "arceus_dump_manifest.json"
+    local yield_every = opts.yield_every or 350
+    local max_records = opts.max_records or 0
+
+    local old_chunk_names = {}
+    if file_exists(manifest_name) then
+        local okr, raw = pcall(readfile, manifest_name)
+        if okr and type(raw) == "string" then
+            local okd, data = pcall(function() return HttpService:JSONDecode(raw) end)
+            if okd and type(data) == "table" and type(data.chunks) == "table" then
+                for _, c in ipairs(data.chunks) do
+                    if type(c) == "table" and c.name then old_chunk_names[c.name] = true end
+                end
+            end
+        end
+    end
+
+    local chunks = {}
+    local buf = {}
+    local buf_len = 0
+    local records = 0
+    local next_id = 0
+    local ids = { [game] = 0 }
+
+    local function flush()
+        if #buf == 0 then return end
+        local name = string.format("%s_%03d.txt", prefix, #chunks + 1)
+        local data = table.concat(buf, "\n")
+        local ok, err = pcall(writefile, name, data)
+        if not ok then error("writefile failed (" .. name .. "): " .. tostring(err)) end
+        chunks[#chunks + 1] = { name = name, bytes = #data, records = #buf }
+        buf = {}
+        buf_len = 0
+    end
+
+    local function emit(line)
+        if buf_len + #line + 1 > chunk_limit then flush() end
+        buf[#buf + 1] = line
+        buf_len = buf_len + #line + 1
+    end
+
+    local queue = { game }
+    local qhead = 1
+    local scanned = 0
+    local stop = false
+
+    while qhead <= #queue and not stop do
+        local inst = queue[qhead]
+        qhead = qhead + 1
+
+        if inst ~= game then
+            next_id = next_id + 1
+            ids[inst] = next_id
+            local pid = 0
+            local par = inst.Parent
+            if par then pid = ids[par] or 0 end
+
+            local okn, nm = pcall(function() return inst.Name end)
+            if not okn then nm = "" end
+
+            emit(next_id .. "\t" .. pid .. "\t" .. inst.ClassName .. "\t" .. esc(nm) .. "\t" .. build_props_safe(inst))
+            records = records + 1
+
+            if max_records > 0 and records >= max_records then stop = true end
+        end
+
+        scanned = scanned + 1
+        if scanned % yield_every == 0 then
+            task.wait()
+            if on_progress then pcall(on_progress, records, #chunks, buf_len) end
+        end
+
+        if not stop then
+            local okc, kids = pcall(inst.GetChildren, inst)
+            if okc then
+                for i = 1, #kids do
+                    local k = kids[i]
+                    if not should_skip(k) then
+                        queue[#queue + 1] = k
                     end
                 end
             end
         end
-        
-        if bestTarget then
-            self.TargetPet = bestTarget
-            -- Route to game-specific handler
-            if activeGame == "Shooter" then
-                self:_HandleShooter(bestTarget)
-            elseif activeGame == "GiftRush" then
-                self:_HandleGiftRush(bestTarget)
-            elseif activeGame == "DontWakeIt" then
-                self:_HandleDontWakeIt(bestTarget)
-            elseif activeGame == "WhereIsIt" then
-                self:_HandleWhereIsIt(bestTarget)
+    end
+
+    flush()
+
+    local manifest = {
+        version = 1,
+        generated = now_str(),
+        place_id = tostring(game.PlaceId),
+        job_id = tostring(game.JobId),
+        record_count = records,
+        chunk_count = #chunks,
+        chunk_limit = chunk_limit,
+        chunks = chunks,
+        truncated = stop,
+    }
+    pcall(writefile, manifest_name, HttpService:JSONEncode(manifest))
+
+    if type(delfile) == "function" then
+        for name in pairs(old_chunk_names) do
+            local still = false
+            for _, c in ipairs(chunks) do
+                if c.name == name then still = true break end
+            end
+            if not still then pcall(delfile, name) end
+        end
+    end
+
+    return manifest
+end
+
+--=============================================================================
+-- read + analyze
+--=============================================================================
+local function read_manifest()
+    if not file_exists(DUMP_CFG.manifest) then return nil end
+    local ok, raw = pcall(readfile, DUMP_CFG.manifest)
+    if not ok or type(raw) ~= "string" then return nil end
+    local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if ok2 and type(data) == "table" then return data end
+    return nil
+end
+
+local function analyze(manifest)
+    local rec_names, rec_parents, rec_classes, rec_props = {}, {}, {}, {}
+    local ids = { remotes = {}, functions = {}, prompts = {}, clicks = {}, tools = {}, values = {}, landmarks = {} }
+    local out = { humans = 0, parts = 0, total = 0 }
+
+    local PART_CLASSES = {
+        Part = true, MeshPart = true, UnionOperation = true, WedgePart = true,
+        CornerWedgePart = true, TrussPart = true, SpawnLocation = true,
+    }
+
+    local function is_landmark(name)
+        local n = string.lower(name or "")
+        local words = { "spawn", "door", "shop", "bank", "quest", "chest", "crate", "portal",
+            "teleport", "checkpoint", "finish", "goal", "lever", "button", "safe", "vault",
+            "lobby", "arena", "npc" }
+        for _, w in ipairs(words) do
+            if string.find(n, w, 1, true) then return true end
+        end
+        return false
+    end
+
+    for _, chunk in ipairs(manifest.chunks or {}) do
+        local ok, raw = pcall(readfile, chunk.name)
+        if ok and type(raw) == "string" then
+            for line in raw:gmatch("[^\n]+") do
+                local sid, spid, class, name, props = line:match("^(%d+)\t(%d*)\t([^\t]+)\t([^\t]*)\t(.*)$")
+                if sid then
+                    local id = tonumber(sid)
+                    local nm = unesc(name)
+                    rec_names[id] = nm
+                    rec_parents[id] = tonumber(spid) or 0
+                    rec_classes[id] = class
+                    rec_props[id] = props
+                    out.total = out.total + 1
+
+                    if class == "Humanoid" then
+                        out.humans = out.humans + 1
+                    elseif class == "RemoteEvent" then
+                        ids.remotes[#ids.remotes + 1] = id
+                    elseif class == "RemoteFunction" then
+                        ids.functions[#ids.functions + 1] = id
+                    elseif class == "ProximityPrompt" then
+                        ids.prompts[#ids.prompts + 1] = id
+                    elseif class == "ClickDetector" then
+                        ids.clicks[#ids.clicks + 1] = id
+                    elseif class == "Tool" then
+                        ids.tools[#ids.tools + 1] = id
+                    elseif PART_CLASSES[class] then
+                        out.parts = out.parts + 1
+                        if is_landmark(nm) then ids.landmarks[#ids.landmarks + 1] = id end
+                    elseif class == "IntValue" or class == "NumberValue" or class == "StringValue" then
+                        ids.values[#ids.values + 1] = id
+                    end
+                end
+            end
+        end
+    end
+
+    local function chain_of(id)
+        local parts = {}
+        local cur = id
+        local guard = 0
+        while cur and cur > 0 and guard < 200 do
+            parts[#parts + 1] = rec_names[cur] or "?"
+            cur = rec_parents[cur] or 0
+            guard = guard + 1
+        end
+        local out_chain = {}
+        for i = #parts, 1, -1 do
+            out_chain[#out_chain + 1] = parts[i]
+        end
+        return out_chain
+    end
+
+    local function collect(id_list, limit)
+        local res = {}
+        local n = math.min(#id_list, limit or 50)
+        for i = 1, n do
+            local id = id_list[i]
+            res[i] = {
+                id = id,
+                name = rec_names[id] or "?",
+                class = rec_classes[id] or "?",
+                props = rec_props[id] or "",
+                chain = chain_of(id),
+            }
+        end
+        return res
+    end
+
+    out.remotes = collect(ids.remotes, 60)
+    out.functions = collect(ids.functions, 40)
+    out.prompts = collect(ids.prompts, 40)
+    out.clicks = collect(ids.clicks, 40)
+    out.tools = collect(ids.tools, 40)
+    out.values = collect(ids.values, 40)
+    out.landmarks = collect(ids.landmarks, 30)
+
+    return out
+end
+
+--=============================================================================
+-- UI library (also injected into every generated cheat script)
+--=============================================================================
+local UI_SRC = [=====[
+local function make_dashboard(opts)
+    opts = opts or {}
+    local UIS = game:GetService("UserInputService")
+    local TweenService = game:GetService("TweenService")
+    local Players = game:GetService("Players")
+
+    local PALETTE = {
+        Color3.fromRGB(255, 58, 92),
+        Color3.fromRGB(64, 126, 255),
+        Color3.fromRGB(0, 228, 255),
+        Color3.fromRGB(168, 70, 255),
+    }
+    local BG = Color3.fromRGB(12, 13, 20)
+    local PANEL = Color3.fromRGB(19, 21, 32)
+    local ROW = Color3.fromRGB(26, 29, 44)
+    local TXT = Color3.fromRGB(234, 238, 248)
+    local MUTED = Color3.fromRGB(140, 148, 168)
+
+    local accent = PALETTE[1]
+    local accent_targets = {}
+
+    local function reg(obj, prop)
+        if obj and prop then
+            accent_targets[#accent_targets + 1] = { obj = obj, prop = prop }
+        end
+    end
+
+    local function get_parent()
+        if type(gethui) == "function" then
+            local ok, h = pcall(gethui)
+            if ok and typeof(h) == "Instance" then return h end
+        end
+        local okc, cg = pcall(function() return game:GetService("CoreGui") end)
+        if okc and cg then
+            if syn and type(syn.protect_gui) == "function" then
+                local f = Instance.new("Folder")
+                local okp = pcall(syn.protect_gui, f)
+                if okp then
+                    f.Parent = cg
+                    return f
+                end
+            end
+            return cg
+        end
+        return Players.LocalPlayer:WaitForChild("PlayerGui")
+    end
+
+    local parent = get_parent()
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ARC_" .. tostring(math.random(100000, 999999))
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 999999
+    gui.Parent = parent
+
+    local cam = workspace.CurrentCamera
+    local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
+    local W = math.min(opts.width or 470, math.max(300, vp.X - 12))
+    local H = math.min(opts.height or 580, math.max(260, vp.Y - 12))
+
+    local root = Instance.new("Frame")
+    root.Name = "Window"
+    root.Size = UDim2.fromOffset(W, H)
+    root.Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2)
+    root.BackgroundColor3 = BG
+    root.BackgroundTransparency = 0.05
+    root.BorderSizePixel = 0
+    root.ClipsDescendants = true
+    root.Active = true
+    root.Parent = gui
+
+    local root_corner = Instance.new("UICorner")
+    root_corner.CornerRadius = UDim.new(0, 14)
+    root_corner.Parent = root
+
+    local root_stroke = Instance.new("UIStroke")
+    root_stroke.Thickness = 1.5
+    root_stroke.Color = accent
+    root_stroke.Transparency = 0.25
+    root_stroke.Parent = root
+    reg(root_stroke, "Color")
+
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 46)
+    header.BackgroundColor3 = PANEL
+    header.BorderSizePixel = 0
+    header.Parent = root
+
+    local line = Instance.new("Frame")
+    line.Name = "AccentLine"
+    line.Size = UDim2.new(1, 0, 0, 2)
+    line.BackgroundColor3 = accent
+    line.BorderSizePixel = 0
+    line.Parent = header
+    reg(line, "BackgroundColor3")
+
+    local logo = Instance.new("TextButton")
+    logo.Name = "Logo"
+    logo.Size = UDim2.fromOffset(34, 34)
+    logo.Position = UDim2.new(0, 10, 0.5, -17)
+    logo.BackgroundTransparency = 1
+    logo.Text = "💠"
+    logo.TextScaled = true
+    logo.Font = Enum.Font.GothamBold
+    logo.TextColor3 = accent
+    logo.AutoButtonColor = false
+    logo.Parent = header
+    reg(logo, "TextColor3")
+
+    local title = Instance.new("TextLabel")
+    title.Name = "Title"
+    title.Size = UDim2.new(1, -110, 0, 22)
+    title.Position = UDim2.new(0, 50, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Text = opts.title or "ARCEUS"
+    title.TextColor3 = TXT
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 15
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+
+    local sub = Instance.new("TextLabel")
+    sub.Name = "Sub"
+    sub.Size = UDim2.new(1, -110, 0, 14)
+    sub.Position = UDim2.new(0, 50, 0, 26)
+    sub.BackgroundTransparency = 1
+    sub.Text = opts.subtitle or "dashboard"
+    sub.TextColor3 = MUTED
+    sub.Font = Enum.Font.Gotham
+    sub.TextSize = 10
+    sub.TextXAlignment = Enum.TextXAlignment.Left
+    sub.Parent = header
+
+    local min_btn = Instance.new("TextButton")
+    min_btn.Name = "Min"
+    min_btn.Size = UDim2.fromOffset(30, 30)
+    min_btn.Position = UDim2.new(1, -40, 0.5, -15)
+    min_btn.BackgroundColor3 = ROW
+    min_btn.BorderSizePixel = 0
+    min_btn.Text = "—"
+    min_btn.TextColor3 = TXT
+    min_btn.Font = Enum.Font.GothamBold
+    min_btn.TextSize = 16
+    min_btn.AutoButtonColor = true
+    min_btn.Parent = header
+    local mc = Instance.new("UICorner")
+    mc.CornerRadius = UDim.new(0, 8)
+    mc.Parent = min_btn
+
+    local tabbar = Instance.new("Frame")
+    tabbar.Name = "Tabs"
+    tabbar.Size = UDim2.new(1, 0, 0, 36)
+    tabbar.Position = UDim2.new(0, 0, 0, 46)
+    tabbar.BackgroundColor3 = PANEL
+    tabbar.BackgroundTransparency = 0.45
+    tabbar.BorderSizePixel = 0
+    tabbar.Parent = root
+
+    local tablist = Instance.new("UIListLayout")
+    tablist.FillDirection = Enum.FillDirection.Horizontal
+    tablist.Padding = UDim.new(0, 4)
+    tablist.VerticalAlignment = Enum.VerticalAlignment.Center
+    tablist.SortOrder = Enum.SortOrder.LayoutOrder
+    tablist.Parent = tabbar
+
+    local tabpad = Instance.new("UIPadding")
+    tabpad.PaddingLeft = UDim.new(0, 8)
+    tabpad.Parent = tabbar
+
+    local body = Instance.new("Frame")
+    body.Name = "Body"
+    body.Size = UDim2.new(1, 0, 1, -82)
+    body.Position = UDim2.new(0, 0, 0, 82)
+    body.BackgroundTransparency = 1
+    body.Parent = root
+
+    local grip = Instance.new("TextButton")
+    grip.Name = "Resize"
+    grip.Size = UDim2.fromOffset(22, 22)
+    grip.Position = UDim2.new(1, -22, 1, -22)
+    grip.BackgroundTransparency = 1
+    grip.Text = "◢"
+    grip.TextColor3 = MUTED
+    grip.TextSize = 14
+    grip.Font = Enum.Font.GothamBold
+    grip.AutoButtonColor = false
+    grip.Parent = root
+
+    local dock = Instance.new("TextButton")
+    dock.Name = "Dock"
+    dock.Size = UDim2.fromOffset(54, 54)
+    dock.Position = UDim2.new(0.5, -27, 0.5, -27)
+    dock.BackgroundColor3 = BG
+    dock.BackgroundTransparency = 0.05
+    dock.Text = "💠"
+    dock.TextScaled = true
+    dock.Font = Enum.Font.GothamBold
+    dock.TextColor3 = accent
+    dock.AutoButtonColor = false
+    dock.Visible = false
+    dock.Parent = gui
+
+    local dc = Instance.new("UICorner")
+    dc.CornerRadius = UDim.new(0, 16)
+    dc.Parent = dock
+
+    local ds = Instance.new("UIStroke")
+    ds.Thickness = 1.5
+    ds.Color = accent
+    ds.Parent = dock
+    reg(ds, "Color")
+    reg(dock, "TextColor3")
+
+    -- drag / resize ----------------------------------------------------------
+    local dragging = false
+    local drag_target = nil
+    local drag_start, drag_pos = nil, nil
+    local drag_moved = false
+
+    local function bind_drag(handle, target)
+        handle.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                drag_moved = false
+                drag_target = target
+                drag_start = input.Position
+                drag_pos = target.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then
+                        dragging = false
+                    end
+                end)
+            end
+        end)
+    end
+
+    bind_drag(header, root)
+    bind_drag(dock, dock)
+
+    local resizing = false
+    local resize_start, resize_size = nil, nil
+    grip.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            resizing = true
+            resize_start = input.Position
+            resize_size = root.Size
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    resizing = false
+                end
+            end)
+        end
+    end)
+
+    UIS.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging and drag_target then
+                local delta = input.Position - drag_start
+                if delta.Magnitude > 6 then drag_moved = true end
+                drag_target.Position = UDim2.new(
+                    drag_pos.X.Scale, drag_pos.X.Offset + delta.X,
+                    drag_pos.Y.Scale, drag_pos.Y.Offset + delta.Y
+                )
+            end
+            if resizing then
+                local delta = input.Position - resize_start
+                local w = math.clamp(resize_size.X.Offset + delta.X, 300, math.max(320, vp.X))
+                local h = math.clamp(resize_size.Y.Offset + delta.Y, 180, math.max(240, vp.Y))
+                root.Size = UDim2.fromOffset(w, h)
+            end
+        end
+    end)
+
+    -- states -----------------------------------------------------------------
+    local minimized = false
+    local saved_size = root.Size
+    local hidden = false
+
+    local function set_minimized(v)
+        minimized = v
+        if v then
+            saved_size = root.Size
+            tabbar.Visible = false
+            body.Visible = false
+            grip.Visible = false
+            root.Size = UDim2.new(0, root.Size.X.Offset, 0, 46)
+        else
+            tabbar.Visible = true
+            body.Visible = true
+            grip.Visible = true
+            root.Size = saved_size
+        end
+    end
+
+    local function set_hidden(v)
+        hidden = v
+        root.Visible = not v
+        dock.Visible = v
+        if v then
+            dock.Position = root.Position
+        else
+            root.Position = dock.Position
+        end
+    end
+
+    local function on_tap(btn, fn)
+        local down = nil
+        btn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                down = input.Position
+            end
+        end)
+        btn.InputEnded:Connect(function(input)
+            if down and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+                local moved = (input.Position - down).Magnitude
+                down = nil
+                if moved < 14 and not drag_moved then
+                    pcall(fn)
+                end
+            end
+        end)
+    end
+
+    on_tap(logo, function() set_hidden(not hidden) end)
+    on_tap(dock, function() set_hidden(false) end)
+    on_tap(min_btn, function() set_minimized(not minimized) end)
+
+    -- pages ------------------------------------------------------------------
+    local pages = {}
+    local tab_buttons = {}
+    local active_page = nil
+    local active_tab = nil
+
+    local function show_page(page)
+        for _, p in ipairs(pages) do
+            p.Visible = (p == page)
+        end
+        active_page = page
+        for _, tb in ipairs(tab_buttons) do
+            local act = (tb.page == page)
+            tb.indicator.Visible = act
+            tb.btn.TextColor3 = act and accent or MUTED
+            if act then active_tab = tb.btn end
+        end
+    end
+
+    local function add_page(name)
+        local page = Instance.new("ScrollingFrame")
+        page.Name = "Page_" .. tostring(name)
+        page.Size = UDim2.new(1, 0, 1, 0)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 3
+        page.ScrollBarImageColor3 = accent
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = false
+        page.Parent = body
+
+        local lay = Instance.new("UIListLayout")
+        lay.Padding = UDim.new(0, 6)
+        lay.SortOrder = Enum.SortOrder.LayoutOrder
+        lay.Parent = page
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 8)
+        pad.PaddingRight = UDim.new(0, 8)
+        pad.PaddingTop = UDim.new(0, 8)
+        pad.PaddingBottom = UDim.new(0, 10)
+        pad.Parent = page
+
+        local tb = Instance.new("TextButton")
+        tb.Name = "Tab_" .. tostring(name)
+        tb.Size = UDim2.fromOffset(96, 28)
+        tb.BackgroundColor3 = ROW
+        tb.BackgroundTransparency = 0.4
+        tb.BorderSizePixel = 0
+        tb.Text = string.upper(tostring(name))
+        tb.TextColor3 = MUTED
+        tb.Font = Enum.Font.GothamBold
+        tb.TextSize = 11
+        tb.AutoButtonColor = false
+        tb.Parent = tabbar
+        local tbc = Instance.new("UICorner")
+        tbc.CornerRadius = UDim.new(0, 8)
+        tbc.Parent = tb
+
+        local indicator = Instance.new("Frame")
+        indicator.Size = UDim2.new(0.6, 0, 0, 2)
+        indicator.Position = UDim2.new(0.2, 0, 1, -3)
+        indicator.BackgroundColor3 = accent
+        indicator.BorderSizePixel = 0
+        indicator.Visible = false
+        indicator.Parent = tb
+        reg(indicator, "BackgroundColor3")
+
+        tb.MouseButton1Click:Connect(function()
+            show_page(page)
+        end)
+
+        pages[#pages + 1] = page
+        tab_buttons[#tab_buttons + 1] = { btn = tb, page = page, indicator = indicator }
+
+        if #pages == 1 then
+            show_page(page)
+        end
+        return page
+    end
+
+    -- widgets ----------------------------------------------------------------
+    local function add_label(page, text, height)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -16, 0, height or 20)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text
+        lbl.TextColor3 = TXT
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 13
+        lbl.TextWrapped = true
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextYAlignment = Enum.TextYAlignment.Top
+        lbl.RichText = true
+        lbl.Parent = page
+        return lbl
+    end
+
+    local function add_button(page, text, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -16, 0, 38)
+        btn.BackgroundColor3 = ROW
+        btn.BorderSizePixel = 0
+        btn.Text = text
+        btn.TextColor3 = TXT
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 13
+        btn.AutoButtonColor = true
+        btn.Parent = page
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 10)
+        c.Parent = btn
+
+        local s = Instance.new("UIStroke")
+        s.Thickness = 1
+        s.Color = accent
+        s.Transparency = 0.55
+        s.Parent = btn
+        reg(s, "Color")
+
+        btn.MouseButton1Click:Connect(function()
+            if callback then
+                local ok, err = pcall(callback)
+                if not ok then warn("[ARC] " .. tostring(err)) end
+            end
+        end)
+        return btn
+    end
+
+    local function add_toggle(page, text, default, callback)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -16, 0, 38)
+        row.BackgroundColor3 = ROW
+        row.BorderSizePixel = 0
+        row.Parent = page
+
+        local rc = Instance.new("UICorner")
+        rc.CornerRadius = UDim.new(0, 8)
+        rc.Parent = row
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -76, 1, 0)
+        lbl.Position = UDim2.new(0, 12, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text
+        lbl.TextColor3 = TXT
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 13
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.Parent = row
+
+        local value = default and true or false
+        local sw = Instance.new("TextButton")
+        sw.Size = UDim2.fromOffset(52, 24)
+        sw.Position = UDim2.new(1, -64, 0.5, -12)
+        sw.BorderSizePixel = 0
+        sw.Text = value and "ON" or "OFF"
+        sw.TextColor3 = Color3.fromRGB(255, 255, 255)
+        sw.Font = Enum.Font.GothamBold
+        sw.TextSize = 11
+        sw.AutoButtonColor = false
+        sw.BackgroundColor3 = value and accent or Color3.fromRGB(48, 52, 68)
+        sw.Parent = row
+
+        local sc = Instance.new("UICorner")
+        sc.CornerRadius = UDim.new(0, 12)
+        sc.Parent = sw
+
+        local function set_value(v)
+            value = v and true or false
+            sw.Text = value and "ON" or "OFF"
+            TweenService:Create(sw, TweenInfo.new(0.18), {
+                BackgroundColor3 = value and accent or Color3.fromRGB(48, 52, 68),
+            }):Play()
+            if callback then
+                local ok, err = pcall(callback, value)
+                if not ok then warn("[ARC] " .. tostring(err)) end
+            end
+        end
+
+        sw.MouseButton1Click:Connect(function()
+            set_value(not value)
+        end)
+
+        return { set = set_value, get = function() return value end, row = row }
+    end
+
+    local function add_input(page, placeholder, default, callback)
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(1, -16, 0, 34)
+        box.BackgroundColor3 = ROW
+        box.BorderSizePixel = 0
+        box.PlaceholderText = placeholder
+        box.Text = default or ""
+        box.TextColor3 = TXT
+        box.PlaceholderColor3 = MUTED
+        box.Font = Enum.Font.Gotham
+        box.TextSize = 13
+        box.ClearTextOnFocus = false
+        box.Parent = page
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 8)
+        c.Parent = box
+
+        local s = Instance.new("UIStroke")
+        s.Thickness = 1
+        s.Color = accent
+        s.Transparency = 0.65
+        s.Parent = box
+        reg(s, "Color")
+
+        box.FocusLost:Connect(function()
+            if callback then
+                local ok, err = pcall(callback, box.Text)
+                if not ok then warn("[ARC] " .. tostring(err)) end
+            end
+        end)
+        return box
+    end
+
+    local function add_progress(page)
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.new(1, -16, 0, 12)
+        bar.BackgroundColor3 = ROW
+        bar.BorderSizePixel = 0
+        bar.Parent = page
+
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(0, 6)
+        bc.Parent = bar
+
+        local fill = Instance.new("Frame")
+        fill.Size = UDim2.new(0, 0, 1, 0)
+        fill.BackgroundColor3 = accent
+        fill.BorderSizePixel = 0
+        fill.Parent = bar
+
+        local fc = Instance.new("UICorner")
+        fc.CornerRadius = UDim.new(0, 6)
+        fc.Parent = fill
+        reg(fill, "BackgroundColor3")
+
+        local lbl = add_label(page, "", 16)
+
+        return {
+            set = function(frac)
+                fill.Size = UDim2.new(math.clamp(frac or 0, 0, 1), 0, 1, 0)
+            end,
+            text = function(t)
+                lbl.Text = t
+            end,
+        }
+    end
+
+    local function clear_page(page)
+        for _, child in ipairs(page:GetChildren()) do
+            if child:IsA("GuiObject") then
+                child:Destroy()
+            end
+        end
+    end
+
+    -- accent cycle + pulse ----------------------------------------------------
+    local function apply_accent(c)
+        local info = TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        for i = #accent_targets, 1, -1 do
+            local e = accent_targets[i]
+            local o = e.obj
+            if o and o.Parent then
+                pcall(function()
+                    TweenService:Create(o, info, { [e.prop] = c }):Play()
+                end)
+            else
+                table.remove(accent_targets, i)
+            end
+        end
+        if active_tab and active_tab.Parent then
+            active_tab.TextColor3 = c
+        end
+    end
+
+    local function pulse(obj)
+        if not obj or not obj.Parent then return end
+        local scale = obj:FindFirstChildOfClass("UIScale")
+        if not scale then
+            scale = Instance.new("UIScale")
+            scale.Parent = obj
+        end
+        scale.Scale = 1
+        TweenService:Create(scale, TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.22 }):Play()
+        task.delay(0.2, function()
+            if obj and obj.Parent and scale and scale.Parent then
+                TweenService:Create(scale, TweenInfo.new(0.32, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+            end
+        end)
+    end
+
+    task.spawn(function()
+        while gui.Parent do
+            task.wait(3 + math.random() * 2)
+            if not gui.Parent then break end
+            local idx = math.random(1, #PALETTE)
+            accent = PALETTE[idx]
+            apply_accent(accent)
+            pulse(logo)
+            pulse(dock)
+        end
+    end)
+
+    return {
+        gui = gui,
+        root = root,
+        add_page = add_page,
+        show_page = show_page,
+        label = add_label,
+        button = add_button,
+        toggle = add_toggle,
+        input = add_input,
+        progress = add_progress,
+        clear_page = clear_page,
+        destroy = function() gui:Destroy() end,
+    }
+end
+]======]
+
+local load_chunk = loadstring or load
+local make_dashboard = assert(load_chunk(UI_SRC .. "\nreturn make_dashboard"))()
+
+--=============================================================================
+-- cheat source builder
+--=============================================================================
+local function lua_serialize(v, indent)
+    indent = indent or 0
+    local pad = string.rep("    ", indent)
+    local pad2 = string.rep("    ", indent + 1)
+    local tv = type(v)
+    if tv == "number" then
+        return tostring(v)
+    elseif tv == "boolean" then
+        return tostring(v)
+    elseif tv == "string" then
+        return string.format("%q", v)
+    elseif tv == "table" then
+        local items = {}
+        for k, val in pairs(v) do
+            local key
+            if type(k) == "number" then
+                key = "[" .. tostring(k) .. "]"
+            else
+                key = "[" .. string.format("%q", tostring(k)) .. "]"
+            end
+            items[#items + 1] = pad2 .. key .. " = " .. lua_serialize(val, indent + 1)
+        end
+        return "{\n" .. table.concat(items, ",\n") .. "\n" .. pad .. "}"
+    end
+    return "nil"
+end
+
+local CHEAT_BODY = [=====[
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+
+local state = {
+    speed = FEATURES.speed.enabled,
+    speed_val = FEATURES.speed.value or 60,
+    jump = FEATURES.jump.enabled,
+    jump_val = FEATURES.jump.value or 90,
+    noclip = false,
+    esp = false,
+    fly = false,
+    fly_speed = 62,
+}
+
+local function apply_movement()
+    local char = player.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if state.speed and hum.WalkSpeed ~= state.speed_val then
+        hum.WalkSpeed = state.speed_val
+    end
+    if state.jump then
+        local ok, usejp = pcall(function() return hum.UseJumpPower end)
+        if ok and usejp == false then
+            pcall(function() hum.UseJumpPower = true end)
+        end
+        if hum.JumpPower ~= state.jump_val then
+            hum.JumpPower = state.jump_val
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        pcall(apply_movement)
+        task.wait(0.25)
+    end
+end)
+
+RunService.Stepped:Connect(function()
+    if not state.noclip then return end
+    pcall(function()
+        local char = player.Character
+        if not char then return end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") and d.CanCollide then
+                d.CanCollide = false
+            end
+        end
+    end)
+end)
+
+local function esp_refresh()
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= player then
+            local char = pl.Character
+            if char then
+                local hl = char:FindFirstChild("ARC_ESP")
+                if state.esp then
+                    if not hl then
+                        hl = Instance.new("Highlight")
+                        hl.Name = "ARC_ESP"
+                        hl.Adornee = char
+                        hl.FillColor = Color3.fromRGB(255, 64, 96)
+                        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                        hl.FillTransparency = 0.55
+                        hl.Parent = char
+                    end
+                elseif hl then
+                    hl:Destroy()
+                end
             end
         end
     end
 end
 
--- Placeholder handlers — fill with reverse-engineered remote calls
-function SleighRun:_HandleShooter(target)
-    -- Hook AimAssist module or fire ShootRemote with target CFrame
-    warn("[AUTO] Shooter: Locking onto " .. target.Name .. " | Score: " .. self:ScorePet(self:ParsePet(target:GetAttribute("PetData"))))
+task.spawn(function()
+    while true do
+        pcall(esp_refresh)
+        task.wait(0.75)
+    end
+end)
+
+local fly_bv = nil
+local function fly_step()
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum) then return end
+    if state.fly then
+        if not fly_bv or fly_bv.Parent ~= hrp then
+            if fly_bv then fly_bv:Destroy() end
+            fly_bv = Instance.new("BodyVelocity")
+            fly_bv.Name = "ARC_Fly"
+            fly_bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+            fly_bv.Parent = hrp
+        end
+        local v = hum.MoveDirection * state.fly_speed
+        if hum.Jump then
+            v = v + Vector3.new(0, state.fly_speed * 0.8, 0)
+        end
+        fly_bv.Velocity = v
+        hum.PlatformStand = true
+    else
+        if fly_bv then
+            fly_bv:Destroy()
+            fly_bv = nil
+        end
+        if hum.PlatformStand then
+            hum.PlatformStand = false
+        end
+    end
 end
 
-function SleighRun:_HandleGiftRush(target)
-    -- Teleport or pathfind to high-value gift near target pet
-    warn("[AUTO] GiftRush: Prioritizing zone near " .. target.Name)
+RunService.Stepped:Connect(function()
+    pcall(fly_step)
+end)
+
+local function resolve_chain(chain)
+    local node = game
+    for i = 1, #chain do
+        local seg = chain[i]
+        local nxt = node:FindFirstChild(seg)
+        if not nxt then
+            local ok, found = pcall(function()
+                for _, d in ipairs(node:GetDescendants()) do
+                    if d.Name == seg then return d end
+                end
+            end)
+            if ok then nxt = found end
+        end
+        if not nxt then return nil end
+        node = nxt
+    end
+    return node
 end
 
-function SleighRun:_HandleDontWakeIt(target)
-    -- Calculate safe radius based on pet size/mutation, move accordingly
-    warn("[AUTO] DontWakeIt: Avoiding " .. target.Name .. " wake radius")
+local function teleport_to_part(part)
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp and part then
+        hrp.CFrame = part.CFrame + Vector3.new(0, 3, 0)
+    end
 end
 
-function SleighRun:_HandleWhereIsIt(target)
-    -- Highlight or auto-click hidden object associated with high-tier pet
-    warn("[AUTO] WhereIsIt: Revealing " .. target.Name .. " location")
+local function find_part_by_name(name)
+    if not name or name == "" then return nil end
+    local needle = string.lower(name)
+    local ok, found = pcall(function()
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("BasePart") and string.find(string.lower(d.Name), needle, 1, true) then
+                return d
+            end
+        end
+    end)
+    if ok then return found end
+    return nil
 end
 
-return SleighRun
+local function fire_remote(chain, text)
+    local remote = resolve_chain(chain)
+    if not remote then
+        warn("[ARC] remote not found")
+        return
+    end
+    local args = {}
+    for token in string.gmatch(text or "", "[^,]+") do
+        local t = token:match("^%s*(.-)%s*$")
+        if t ~= "" then
+            local n = tonumber(t)
+            if n then
+                args[#args + 1] = n
+            elseif t == "true" then
+                args[#args + 1] = true
+            elseif t == "false" then
+                args[#args + 1] = false
+            else
+                args[#args + 1] = t
+            end
+        end
+    end
+    if remote:IsA("RemoteEvent") then
+        remote:FireServer(table.unpack(args))
+    elseif remote:IsA("RemoteFunction") then
+        pcall(function() remote:InvokeServer(table.unpack(args)) end)
+    end
+end
+
+local dash = make_dashboard({
+    title = "ARCEUS // CHEAT",
+    subtitle = "generated build",
+    width = 440,
+    height = 560,
+})
+
+local main = dash.add_page("MAIN")
+dash.label(main, "<b>CLIENT-SIDE</b> — local modules", 18)
+dash.toggle(main, "Speed hack (walkspeed)", state.speed, function(v) state.speed = v end)
+dash.input(main, "walkspeed value", tostring(state.speed_val), function(t)
+    local n = tonumber(t)
+    if n then state.speed_val = math.clamp(n, 8, 512) end
+end)
+dash.toggle(main, "Jump power", state.jump, function(v) state.jump = v end)
+dash.input(main, "jump power value", tostring(state.jump_val), function(t)
+    local n = tonumber(t)
+    if n then state.jump_val = math.clamp(n, 20, 500) end
+end)
+dash.toggle(main, "Noclip", state.noclip, function(v) state.noclip = v end)
+dash.toggle(main, "ESP (Highlight players)", state.esp, function(v) state.esp = v end)
+dash.toggle(main, "Fly (BodyVelocity)", state.fly, function(v) state.fly = v end)
+dash.input(main, "fly speed", tostring(state.fly_speed), function(t)
+    local n = tonumber(t)
+    if n then state.fly_speed = math.clamp(n, 10, 400) end
+end)
+
+local tp = dash.add_page("TELEPORT")
+dash.label(tp, "search live game by part name", 18)
+local name_box = dash.input(tp, "part name", "", nil)
+dash.button(tp, "TELEPORT TO NAME", function()
+    local p = find_part_by_name(name_box.Text)
+    if p then
+        teleport_to_part(p)
+    else
+        warn("[ARC] part not found: " .. tostring(name_box.Text))
+    end
+end)
+
+if FEATURES.teleport and FEATURES.teleport.targets then
+    for _, e in ipairs(FEATURES.teleport.targets) do
+        dash.button(tp, "TP -> " .. e.name, function()
+            local node = resolve_chain(e.chain)
+            if node and node:IsA("BasePart") then
+                teleport_to_part(node)
+            else
+                warn("[ARC] target gone: " .. e.name)
+            end
+        end)
+    end
+end
+
+if FEATURES.remotes and #FEATURES.remotes > 0 then
+    local rp = dash.add_page("REMOTES")
+    dash.label(rp, "args = comma separated: 12, true, text  (signature unknown = ?)", 30)
+    for _, e in ipairs(FEATURES.remotes) do
+        local args_box = dash.input(rp, "args for " .. e.name, "", nil)
+        dash.button(rp, "FIRE  " .. e.name, function()
+            fire_remote(e.chain, args_box.Text)
+        end)
+    end
+end
+
+if FEATURES.prompts and #FEATURES.prompts > 0 then
+    local pp = dash.add_page("PROMPTS")
+    for _, e in ipairs(FEATURES.prompts) do
+        dash.button(pp, "TRIGGER  " .. e.name, function()
+            local node = resolve_chain(e.chain)
+            if not node then return end
+            if type(fireproximityprompt) == "function" then
+                pcall(fireproximityprompt, node)
+            else
+                pcall(function() node.HoldBegan:Fire() end)
+            end
+        end)
+    end
+end
+
+if FEATURES.clicks and #FEATURES.clicks > 0 then
+    local cp = dash.add_page("CLICKS")
+    for _, e in ipairs(FEATURES.clicks) do
+        dash.button(cp, "CLICK  " .. e.name, function()
+            local node = resolve_chain(e.chain)
+            if not node then return end
+            if type(fireclickdetector) == "function" then
+                pcall(fireclickdetector, node, 1)
+            else
+                pcall(function() node.MouseClick:Fire() end)
+            end
+        end)
+    end
+end
+
+local info = dash.add_page("INFO")
+dash.label(info, "build: " .. tostring(FEATURES.meta.generated), 16)
+dash.label(info, "dump records: " .. tostring(FEATURES.meta.records), 16)
+dash.label(info, "client-side: speed, jump, noclip, esp, fly, teleport", 30)
+]=====]
+
+local function build_cheat_source(sel, manifest, analysis)
+    local features = {
+        meta = {
+            generated = now_str(),
+            records = (manifest and manifest.record_count) or 0,
+        },
+        speed = { enabled = sel.speed and true or false, value = 60 },
+        jump = { enabled = sel.jump and true or false, value = 90 },
+        noclip = { enabled = sel.noclip and true or false },
+        esp = { enabled = sel.esp and true or false },
+        fly = { enabled = sel.fly and true or false },
+        teleport = { enabled = sel.teleport and true or false, targets = sel.targets or {} },
+        remotes = sel.remotes or {},
+        prompts = sel.prompts or {},
+        clicks = sel.clicks or {},
+    }
+
+    local src = {}
+    src[#src + 1] = "-- ARCEUS CHEAT :: generated " .. now_str()
+    src[#src + 1] = "-- dump records: " .. tostring(features.meta.records)
+    src[#src + 1] = "local FEATURES = " .. lua_serialize(features) .. "\n"
+    src[#src + 1] = UI_SRC .. "\n"
+    src[#src + 1] = CHEAT_BODY
+    return table.concat(src, "\n")
+end
+
+--=============================================================================
+-- suite dashboard
+--=============================================================================
+local dash = make_dashboard({
+    title = "ARCEUS // SUITE",
+    subtitle = "target replicator",
+    width = 480,
+    height = 600,
+})
+
+local page_dump = dash.add_page("DUMP")
+local page_scan = dash.add_page("SCAN")
+local page_build = dash.add_page("BUILD")
+
+local state = {
+    manifest = nil,
+    analysis = nil,
+    last_src = nil,
+    last_name = nil,
+}
+
+local scan_rows = {}
+local sel_handles = {
+    speed = nil, jump = nil, noclip = nil, esp = nil, fly = nil, teleport = nil,
+}
+
+local rebuild_scan
+
+-- DUMP tab -------------------------------------------------------------------
+dash.label(page_dump,
+    "output: /storage/emulated/0/Arceus X/Workspace/arceus_dump_###.txt\n" ..
+    "isang walk mula sa game (walang duplicate) · chunk under 240 KB · overwrite per run",
+    40)
+
+local dump_progress = dash.progress(page_dump)
+local dump_status = dash.label(page_dump, "idle", 20)
+
+local dumping = false
+local dump_btn
+dump_btn = dash.button(page_dump, "DUMP ALL", function()
+    if dumping then return end
+    dumping = true
+    dump_btn.Text = "DUMPING..."
+    dump_progress.set(0)
+
+    task.spawn(function()
+        local ok, manifest = pcall(run_dump, DUMP_CFG, function(records, chunks, buf_len)
+            dump_status.Text = string.format("records: %d · chunks: %d · buffer: %d", records, chunks, buf_len)
+            dump_progress.set(math.min(0.95, records / 20000))
+        end)
+        dumping = false
+        dump_btn.Text = "DUMP ALL"
+
+        if ok and type(manifest) == "table" then
+            state.manifest = manifest
+            local total = 0
+            for _, c in ipairs(manifest.chunks) do total = total + (c.bytes or 0) end
+            dump_status.Text = string.format("%d records · %d chunks · %.1f KB\nmanifest: %s",
+                manifest.record_count, manifest.chunk_count, total / 1024, DUMP_CFG.manifest)
+            dump_progress.set(1)
+        else
+            dump_status.Text = "error: " .. tostring(manifest)
+        end
+    end)
+end)
+
+local analyze_btn
+analyze_btn = dash.button(page_dump, "ANALYZE DUMP", function()
+    local m = state.manifest or read_manifest()
+    if not m then
+        dump_status.Text = "walang dump — run DUMP ALL first"
+        return
+    end
+    state.manifest = m
+    local ok, res = pcall(analyze, m)
+    if not ok then
+        dump_status.Text = "analyze error: " .. tostring(res)
+        return
+    end
+    state.analysis = res
+    rebuild_scan(res)
+    dash.show_page(page_scan)
+end)
+
+-- SCAN tab -------------------------------------------------------------------
+rebuild_scan = function(res)
+    dash.clear_page(page_scan)
+    for i = #scan_rows, 1, -1 do scan_rows[i] = nil end
+
+    dash.label(page_scan, "<b>CONFIRM</b> — piliin kung ano ang isasama sa cheat script", 20)
+
+    dash.label(page_scan, string.format(
+        "<b>CLIENT-SIDE</b> — 100%% local · humans=%d parts=%d", res.humans, res.parts), 34)
+    sel_handles.speed = dash.toggle(page_scan, "Speed hack (walkspeed)", true, nil)
+    sel_handles.jump = dash.toggle(page_scan, "Jump power", true, nil)
+    sel_handles.noclip = dash.toggle(page_scan, "Noclip", true, nil)
+    sel_handles.esp = dash.toggle(page_scan, "ESP (Highlight players)", true, nil)
+    sel_handles.fly = dash.toggle(page_scan, "Fly (BodyVelocity)", true, nil)
+    sel_handles.teleport = dash.toggle(page_scan, "Teleport (search + landmarks)", true, nil)
+
+    if #res.remotes > 0 then
+        dash.label(page_scan, string.format(
+            "<b>REMOTE EVENTS</b> — %d found · ? = arg signature unknown", #res.remotes), 34)
+        for _, e in ipairs(res.remotes) do
+            local h = dash.toggle(page_scan, "?  " .. e.name .. "  [" .. e.class .. "]", false, nil)
+            scan_rows[#scan_rows + 1] = { kind = "remote", entry = e, handle = h }
+        end
+    end
+
+    if #res.functions > 0 then
+        dash.label(page_scan, string.format("<b>REMOTE FUNCTIONS</b> — %d found · ? args", #res.functions), 34)
+        for _, e in ipairs(res.functions) do
+            local h = dash.toggle(page_scan, "?  " .. e.name, false, nil)
+            scan_rows[#scan_rows + 1] = { kind = "remote", entry = e, handle = h }
+        end
+    end
+
+    if #res.prompts > 0 then
+        dash.label(page_scan, string.format("<b>PROXIMITY PROMPTS</b> — %d found", #res.prompts), 34)
+        for _, e in ipairs(res.prompts) do
+            local h = dash.toggle(page_scan, e.name, false, nil)
+            scan_rows[#scan_rows + 1] = { kind = "prompt", entry = e, handle = h }
+        end
+    end
+
+    if #res.clicks > 0 then
+        dash.label(page_scan, string.format("<b>CLICK DETECTORS</b> — %d found", #res.clicks), 30)
+        for _, e in ipairs(res.clicks) do
+            local h = dash.toggle(page_scan, e.name, false, nil)
+            scan_rows[#scan_rows + 1] = { kind = "click", entry = e, handle = h }
+        end
+    end
+end
+
+dash.label(page_scan, "wala pang analysis — DUMP then ANALYZE", 24)
+
+-- BUILD tab ------------------------------------------------------------------
+local build_name = dash.input(page_build, "file name (no extension)", "cheat_built", nil)
+local build_status = dash.label(page_build, "walang build pa", 60)
+
+local build_btn
+build_btn = dash.button(page_build, "GENERATE CHEAT SCRIPT", function()
+    if not state.analysis then
+        build_status.Text = "wala pang analysis — DUMP then ANALYZE first"
+        return
+    end
+
+    local sel = { remotes = {}, prompts = {}, clicks = {}, targets = {} }
+    sel.speed = sel_handles.speed and sel_handles.speed.get() or false
+    sel.jump = sel_handles.jump and sel_handles.jump.get() or false
+    sel.noclip = sel_handles.noclip and sel_handles.noclip.get() or false
+    sel.esp = sel_handles.esp and sel_handles.esp.get() or false
+    sel.fly = sel_handles.fly and sel_handles.fly.get() or false
+    sel.teleport = sel_handles.teleport and sel_handles.teleport.get() or false
+
+    for _, row in ipairs(scan_rows) do
+        if row.handle.get() then
+            if row.kind == "remote" then
+                sel.remotes[#sel.remotes + 1] = row.entry
+            elseif row.kind == "prompt" then
+                sel.prompts[#sel.prompts + 1] = row.entry
+            elseif row.kind == "click" then
+                sel.clicks[#sel.clicks + 1] = row.entry
+            end
+        end
+    end
+
+    if sel.teleport and state.analysis.landmarks then
+        for _, e in ipairs(state.analysis.landmarks) do
+            sel.targets[#sel.targets + 1] = e
+        end
+    end
+
+    local src = build_cheat_source(sel, state.manifest, state.analysis)
+    local fname = tostring(build_name.Text or "cheat_built")
+    fname = fname:gsub("%.lua$", "")
+    if fname == "" then fname = "cheat_built" end
+
+    local ok, err = pcall(writefile, fname .. ".lua", src)
+    if not ok then
+        build_status.Text = "write error: " .. tostring(err)
+        return
+    end
+
+    state.last_src = src
+    state.last_name = fname .. ".lua"
+    build_status.Text = string.format(
+        "written: %s  (%.1f KB)\nspeed=%s jump=%s noclip=%s esp=%s fly=%s tp=%s\nremotes=%d prompts=%d clicks=%d",
+        state.last_name, #src / 1024,
+        tostring(sel.speed), tostring(sel.jump), tostring(sel.noclip),
+        tostring(sel.esp), tostring(sel.fly), tostring(sel.teleport),
+        #sel.remotes, #sel.prompts, #sel.clicks)
+end)
+
+local run_btn
+run_btn = dash.button(page_build, "RUN LAST BUILD", function()
+    if not state.last_src then
+        build_status.Text = "wala pang build"
+        return
+    end
+    local fn = load_chunk(state.last_src)
+    if not fn then
+        build_status.Text = "loadstring failed"
+        return
+    end
+    local ok, err = pcall(fn)
+    if not ok then
+        build_status.Text = "run error: " .. tostring(err)
+    else
+        build_status.Text = "running " .. tostring(state.last_name)
+    end
+end)
