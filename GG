@@ -1,29 +1,39 @@
 --[[
-    ARCEUS DUMP v3  ::  single-file target replicator
+    ARCEUS SLEIGH LOG v4  ::  specialized traffic logger
     executor : Arceus X (Android) / syn-compatible
-    writes   : /storage/emulated/0/Arceus X/Workspace/arceus_dump.txt
+    writes   : /storage/emulated/0/Arceus X/Workspace/arceus_sleigh_log.txt
 
-    v3:
-      - ISANG txt file — one line per instance, tree order (parent_id chain gives the path)
-      - dashboard is DUMP-ONLY (button, progress, status, stop)
-      - logo is a SEPARATE ScreenGui: floating, draggable anywhere, same accent cycle + pulse,
-        tap = hide/show the dashboard
+    auto-filter : instance name OR ancestor name contains "sleigh" (case-insensitive)
+    captures    : FireServer / InvokeServer (with return), OnClientEvent callbacks
+                  created after injection, ProximityPrompt triggers
+    START LOG   : truncates file, writes header, scans architecture (ARCH lines)
+    STOP LOG    : flushes, appends summary footer, file ready
+
+    format : time | TAG | Class | path | method | (args) [=> (ret)]
+    tags   : FIRE / INVOKE / RECV / PROMPT / ARCH
 ]]
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
-local DUMP_CFG = {
-    out_file = "arceus_dump.txt",
-    flush_bytes = 96 * 1024,   -- stream chunk when appendfile is available
-    yield_every = 300,         -- instances per task.wait
-    hard_cap_mb = 48,          -- safety stop if a game is absurdly big (0 = off)
+local CFG = {
+    file = "arceus_sleigh_log.txt",
+    keywords = { "sleigh" },
+    max_arch = 400,
+    max_nodes = 60000,
+    soft_cap_mb = 48,
 }
 
 --=============================================================================
 -- utils
 --=============================================================================
+local pack = table.pack or function(...)
+    return { n = select("#", ...), ... }
+end
+local unpack_fn = table.unpack
+if not unpack_fn then unpack_fn = unpack end
+
 local function now_str()
     local ok, s = pcall(function()
         return DateTime.now():FormatLocalTime("YYYY-MM-DD HH:MM:SS", "en-us")
@@ -32,122 +42,89 @@ local function now_str()
     return tostring(os.time())
 end
 
-local function esc(s)
-    s = tostring(s)
-    if #s > 80 then s = s:sub(1, 80) end
-    s = s:gsub("%%", "%%25")
-    s = s:gsub("\t", "%%09")
-    s = s:gsub("\n", "%%0A")
-    s = s:gsub("\r", "%%0D")
-    s = s:gsub(";", "%%3B")
-    return s
+local function stamp()
+    local base = "00:00:00"
+    local ok, s = pcall(function()
+        return DateTime.now():FormatLocalTime("HH:MM:SS", "en-us")
+    end)
+    if ok and type(s) == "string" then base = s end
+    local ms = math.floor((tick() % 1) * 1000)
+    return string.format("%s.%03d", base, ms)
 end
 
-local function fmt_num(n)
-    if n ~= n or n == math.huge or n == -math.huge then return "0" end
-    local s = string.format("%.3f", n)
-    s = s:gsub("(%.%d-)0+$", "%1")
-    if s:sub(-1) == "." then s = s:sub(1, -2) end
-    return s
-end
-
-local function ser(v)
+local function ser_arg(v, depth)
+    depth = depth or 0
     local t = typeof(v)
-    if t == "number" then
-        return fmt_num(v)
-    elseif t == "boolean" then
-        return v and "1" or "0"
-    elseif t == "string" then
-        return esc(v)
-    elseif t == "Vector3" then
-        return fmt_num(v.X) .. "," .. fmt_num(v.Y) .. "," .. fmt_num(v.Z)
-    elseif t == "Vector2" then
-        return fmt_num(v.X) .. "," .. fmt_num(v.Y)
-    elseif t == "Color3" then
-        return string.format("%d,%d,%d",
-            math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
-    elseif t == "EnumItem" then
-        return v.Name
-    elseif t == "Instance" then
-        return v.ClassName .. ":" .. esc(v.Name)
-    elseif t == "CFrame" then
-        local p = v.Position
-        return fmt_num(p.X) .. "," .. fmt_num(p.Y) .. "," .. fmt_num(p.Z)
-    elseif t == "UDim2" then
-        return fmt_num(v.X.Offset) .. "," .. fmt_num(v.Y.Offset)
+    if t == "nil" then return "nil" end
+    if t == "boolean" or t == "number" then return tostring(v) end
+    if t == "string" then
+        local s = v
+        if #s > 160 then s = s:sub(1, 160) .. "..." end
+        s = s:gsub("\\", "\\\\")
+        s = s:gsub("\"", "\\\"")
+        s = s:gsub("\n", "\\n")
+        s = s:gsub("\r", "\\r")
+        s = s:gsub("\t", "\\t")
+        return '"' .. s .. '"'
     end
+    if t == "Instance" then
+        local okc, cls = pcall(function() return v.ClassName end)
+        local okn, nm = pcall(function() return v.Name end)
+        return (okc and cls or "Instance") .. "@" .. (okn and nm or "?")
+    end
+    if t == "EnumItem" then
+        local okn, nm = pcall(function() return v.Name end)
+        local oke, en = pcall(function() return v.EnumType end)
+        return "Enum." .. tostring(oke and en or "?") .. "." .. tostring(okn and nm or "?")
+    end
+    if t == "Vector3" or t == "Vector2" or t == "CFrame" or t == "Color3"
+        or t == "UDim2" or t == "BrickColor" then
+        local ok, s = pcall(function() return tostring(v) end)
+        return ok and s or t
+    end
+    if t == "table" then
+        if depth >= 3 then return "{...}" end
+        local parts = {}
+        local count = 0
+        pcall(function()
+            for k, val in pairs(v) do
+                count = count + 1
+                if count > 20 then
+                    parts[#parts + 1] = "..."
+                    break
+                end
+                if type(k) == "number" then
+                    parts[#parts + 1] = ser_arg(val, depth + 1)
+                else
+                    parts[#parts + 1] = tostring(k) .. "=" .. ser_arg(val, depth + 1)
+                end
+            end
+        end)
+        local joined = table.concat(parts, ",")
+        if #joined > 260 then joined = joined:sub(1, 260) .. "..." end
+        return "{" .. joined .. "}"
+    end
+    if t == "function" then return "function" end
     return t
 end
 
---=============================================================================
--- property slice (the "pattern" — what a cheat script actually needs)
---=============================================================================
-local ZERO3 = Vector3.new(0, 0, 0)
-
-local function build_props(inst)
+local function path_of(inst)
+    local parts = {}
+    local cur = inst
+    local guard = 0
+    while cur and cur ~= game and guard < 28 do
+        local ok, nm = pcall(function() return cur.Name end)
+        if not ok then break end
+        parts[#parts + 1] = tostring(nm)
+        local okp, par = pcall(function() return cur.Parent end)
+        if not okp then break end
+        cur = par
+        guard = guard + 1
+    end
     local out = {}
-    local function add(k, v, def)
-        if v == nil then return end
-        if def ~= nil and v == def then return end
-        out[#out + 1] = k .. "=" .. ser(v)
-    end
-
-    if inst:IsA("BasePart") then
-        add("P", inst.Position, ZERO3)
-        add("S", inst.Size)
-        add("A", inst.Anchored, false)
-        add("C", inst.CanCollide, true)
-        add("T", inst.Transparency, 0)
-        add("M", inst.Material, Enum.Material.Plastic)
-        if inst:IsA("MeshPart") then
-            local okm, mid = pcall(function() return inst.MeshId end)
-            if okm then add("MID", mid) end
-        end
-        if inst:IsA("Part") then
-            local ok, sh = pcall(function() return inst.Shape end)
-            if ok then add("SH", sh, Enum.PartType.Block) end
-        end
-        if inst:IsA("Decal") or inst:IsA("Texture") then
-            local okt, tx = pcall(function() return inst.Texture end)
-            if okt then add("TX", tx) end
-        end
-    end
-    if inst:IsA("Humanoid") then
-        add("HP", inst.Health)
-        add("MH", inst.MaxHealth)
-        add("WS", inst.WalkSpeed)
-        add("JP", inst.JumpPower)
-        local ok, jh = pcall(function() return inst.JumpHeight end)
-        if ok then add("JH", jh) end
-    end
-    if inst:IsA("ValueBase") then
-        add("V", inst.Value)
-    end
-    if inst:IsA("Tool") then
-        add("RH", inst.RequiresHandle, true)
-        add("CD", inst.CanBeDropped, true)
-    end
-    if inst:IsA("ProximityPrompt") then
-        add("AT", inst.ActionText)
-        add("OD", inst.ObjectText)
-        add("HD", inst.HoldDuration, 0)
-        add("MD", inst.MaxActivationDistance)
-        add("EN", inst.Enabled, true)
-    end
-    if inst:IsA("ClickDetector") then
-        add("MD", inst.MaxActivationDistance)
-    end
-    if inst:IsA("BaseScript") then
-        add("DIS", inst.Disabled, false)
-    end
-
-    return table.concat(out, ";")
-end
-
-local function build_props_safe(inst)
-    local ok, res = pcall(build_props, inst)
-    if ok and type(res) == "string" then return res end
-    return ""
+    for i = #parts, 1, -1 do out[#out + 1] = parts[i] end
+    if cur == game then return "game/" .. table.concat(out, "/") end
+    return table.concat(out, "/")
 end
 
 local SKIP_CLASS = {
@@ -156,146 +133,433 @@ local SKIP_CLASS = {
 }
 
 --=============================================================================
--- single-file dump  (one walk, no duplicates, streaming write)
+-- auto-filter  (name or ancestor name contains a keyword)
 --=============================================================================
-local function run_dump(opts, on_progress, should_cancel)
-    local out_file   = opts.out_file or "arceus_dump.txt"
-    local flush_bytes = opts.flush_bytes or (96 * 1024)
-    local yield_every = opts.yield_every or 300
-    local hard_cap    = (opts.hard_cap_mb or 48) * 1024 * 1024
+local TARGET_CACHE = setmetatable({}, { __mode = "k" })
 
-    local use_append = (type(appendfile) == "function")
-    local pending = {}      -- mode B: all pieces until one writefile
-    local buffer = {}
-    local buf_bytes = 0
-    local total_bytes = 0
-    local wrote_any = false
-    local records = 0
-
-    local function raw_write(data)
-        if use_append then
-            if not wrote_any then
-                local ok, err = pcall(writefile, out_file, data)
-                if not ok then error("writefile failed: " .. tostring(err)) end
-                wrote_any = true
-            else
-                local ok, err = pcall(appendfile, out_file, data)
-                if not ok then error("appendfile failed: " .. tostring(err)) end
-            end
-        else
-            pending[#pending + 1] = data
-        end
-        total_bytes = total_bytes + #data
-    end
-
-    local function flush()
-        if #buffer == 0 then return end
-        local data = table.concat(buffer, "\n") .. "\n"
-        buffer = {}
-        buf_bytes = 0
-        raw_write(data)
-    end
-
-    local function emit(line)
-        if buf_bytes + #line + 1 > flush_bytes then flush() end
-        buffer[#buffer + 1] = line
-        buf_bytes = buf_bytes + #line + 1
-    end
-
-    -- header -----------------------------------------------------------------
-    emit("# ARCEUS DUMP v3")
-    emit("# generated : " .. now_str())
-    emit("# place_id  : " .. tostring(game.PlaceId) .. "   job_id: " .. tostring(game.JobId))
-    emit("# format    : id<TAB>parent_id<TAB>ClassName<TAB>Name<TAB>props")
-    emit("# props     : key=value;key=value   (escapes: %%25 %%09 %%0A %%0D %%3B)")
-    emit("# note      : parent_id 0 = child of game. one line per instance. single walk, no duplicates.")
-    emit("# ---")
-
-    local ids = { [game] = 0 }
-    local next_id = 0
-    local queue = { game }
-    local qhead = 1
-    local scanned = 0
-    local counts = {
-        RemoteEvent = 0, RemoteFunction = 0, ProximityPrompt = 0,
-        ClickDetector = 0, Humanoid = 0, Tool = 0,
-    }
-
-    local cancelled = false
-    local cap_hit = false
-
-    while qhead <= #queue do
-        local inst = queue[qhead]
-        qhead = qhead + 1
-
-        if inst ~= game then
-            next_id = next_id + 1
-            ids[inst] = next_id
-
-            local pid = 0
-            local par = inst.Parent
-            if par then pid = ids[par] or 0 end
-
-            local okn, nm = pcall(function() return inst.Name end)
-            if not okn then nm = "" end
-
-            local cls = inst.ClassName
-            emit(tostring(next_id) .. "\t" .. tostring(pid) .. "\t" .. cls .. "\t" ..
-                 esc(nm) .. "\t" .. build_props_safe(inst))
-
-            records = records + 1
-            if counts[cls] then counts[cls] = counts[cls] + 1 end
-        end
-
-        local okc, kids = pcall(inst.GetChildren, inst)
-        if okc then
-            for i = 1, #kids do
-                local k = kids[i]
-                if not SKIP_CLASS[k.ClassName] then
-                    queue[#queue + 1] = k
+local function is_target(inst)
+    if typeof(inst) ~= "Instance" then return false end
+    if TARGET_CACHE[inst] then return true end
+    local cur = inst
+    local guard = 0
+    while cur and cur ~= game and guard < 32 do
+        local ok, nm = pcall(function() return cur.Name end)
+        if ok and type(nm) == "string" then
+            local ln = string.lower(nm)
+            for _, kw in ipairs(CFG.keywords) do
+                if string.find(ln, kw, 1, true) then
+                    TARGET_CACHE[inst] = true
+                    return true
                 end
             end
         end
-
-        scanned = scanned + 1
-        if scanned % yield_every == 0 then
-            task.wait()
-            if on_progress then pcall(on_progress, records, total_bytes + buf_bytes) end
-            if should_cancel and should_cancel() then cancelled = true break end
-            if hard_cap > 0 and (total_bytes + buf_bytes) > hard_cap then cap_hit = true break end
-        end
+        local okp, par = pcall(function() return cur.Parent end)
+        if not okp then break end
+        cur = par
+        guard = guard + 1
     end
-
-    -- footer -----------------------------------------------------------------
-    emit("# ---")
-    emit(string.format(
-        "# summary   : RemoteEvent=%d RemoteFunction=%d ProximityPrompt=%d ClickDetector=%d Humanoid=%d Tool=%d",
-        counts.RemoteEvent, counts.RemoteFunction, counts.ProximityPrompt,
-        counts.ClickDetector, counts.Humanoid, counts.Tool))
-    emit(string.format("# end       : records=%d%s%s",
-        records,
-        cancelled and "  (cancelled)" or "",
-        cap_hit and "  (CAP HIT)" or ""))
-    flush()
-
-    if not use_append then
-        local blob = table.concat(pending)
-        local ok, err = pcall(writefile, out_file, blob)
-        if not ok then error("writefile failed: " .. tostring(err)) end
-    end
-
-    return {
-        file = out_file,
-        records = records,
-        bytes = total_bytes,
-        cancelled = cancelled,
-        cap_hit = cap_hit,
-        append_mode = use_append,
-    }
+    return false
 end
 
 --=============================================================================
--- DASHBOARD (dump-only) + FLOATING LOGO (separate ScreenGui)
+-- log store (queue -> streamed append / buffered single write)
+--=============================================================================
+local LOG = {
+    on = false,
+    file = CFG.file,
+    append_ok = type(appendfile) == "function",
+    queue = {},
+    pending = {},
+    bytes = 0,
+    records = 0,
+    counts = {},
+    remotes = {},
+    header_done = false,
+    t0 = 0,
+    flush_cb = nil,
+}
+
+local function enqueue(tag, line)
+    LOG.queue[#LOG.queue + 1] = line
+    LOG.counts[tag] = (LOG.counts[tag] or 0) + 1
+    LOG.records = LOG.records + 1
+end
+
+local function flush_log()
+    if #LOG.queue == 0 then return end
+    local chunk = table.concat(LOG.queue, "\n") .. "\n"
+    LOG.queue = {}
+    if LOG.append_ok then
+        local ok
+        if not LOG.header_done then
+            ok = pcall(writefile, LOG.file, chunk)
+        else
+            ok = pcall(appendfile, LOG.file, chunk)
+        end
+        if ok then
+            LOG.header_done = true
+            LOG.bytes = LOG.bytes + #chunk
+        end
+    else
+        LOG.pending[#LOG.pending + 1] = chunk
+        LOG.bytes = LOG.bytes + #chunk
+    end
+end
+
+--=============================================================================
+-- architecture scan (auto discovery of sleigh-related objects)
+--=============================================================================
+local scan_running = false
+local function spawn_arch_scan()
+    if scan_running then return end
+    scan_running = true
+    task.spawn(function()
+        local found, remotes, visited = 0, 0, 0
+        local queue = { game }
+        local head = 1
+
+        while head <= #queue and visited < CFG.max_nodes and LOG.on do
+            local inst = queue[head]
+            head = head + 1
+            visited = visited + 1
+
+            if inst ~= game then
+                local okn, nm = pcall(function() return inst.Name end)
+                if okn and type(nm) == "string" then
+                    local ln = string.lower(nm)
+                    local hit = false
+                    for _, kw in ipairs(CFG.keywords) do
+                        if string.find(ln, kw, 1, true) then hit = true break end
+                    end
+                    if hit then
+                        local okc, cls = pcall(function() return inst.ClassName end)
+                        if okc then
+                            if cls == "RemoteEvent" or cls == "RemoteFunction" then
+                                remotes = remotes + 1
+                            end
+                            found = found + 1
+                            if found <= CFG.max_arch then
+                                local okp, path = pcall(path_of, inst)
+                                local extra = ""
+                                if cls == "ProximityPrompt" then
+                                    local ok1, at = pcall(function() return inst.ActionText end)
+                                    local ok2, ot = pcall(function() return inst.ObjectText end)
+                                    extra = " action=" .. tostring(ok1 and at or "") ..
+                                            " object=" .. tostring(ok2 and ot or "")
+                                end
+                                enqueue("ARCH", stamp() .. " | ARCH | " .. cls .. " | " ..
+                                    (okp and path or "?") .. " | - | (-" .. extra .. ")")
+                            end
+                        end
+                    end
+                end
+            end
+
+            local okc2, kids = pcall(inst.GetChildren, inst)
+            if okc2 then
+                for i = 1, #kids do
+                    local k = kids[i]
+                    local okk, kc = pcall(function() return k.ClassName end)
+                    if okk and not SKIP_CLASS[kc] then
+                        queue[#queue + 1] = k
+                    end
+                end
+            end
+
+            if visited % 350 == 0 then
+                task.wait()
+                pcall(flush_log)
+            end
+        end
+
+        if LOG.on then
+            enqueue("ARCH", stamp() .. " | ARCH | SUMMARY | - | - | (matches=" ..
+                found .. " remotes=" .. remotes .. " scanned=" .. visited .. ")")
+            pcall(flush_log)
+        end
+        scan_running = false
+    end)
+end
+
+--=============================================================================
+-- start / stop
+--=============================================================================
+local function start_logger()
+    if LOG.on then return end
+
+    LOG.queue = {}
+    LOG.pending = {}
+    LOG.bytes = 0
+    LOG.records = 0
+    LOG.counts = {}
+    LOG.remotes = {}
+    LOG.header_done = false
+    LOG.t0 = os.clock()
+    LOG.on = true
+
+    local hdr = {}
+    hdr[#hdr + 1] = "# ARCEUS SLEIGH LOG v4"
+    hdr[#hdr + 1] = "# started  : " .. now_str()
+    hdr[#hdr + 1] = "# place_id : " .. tostring(game.PlaceId) .. "   job_id: " .. tostring(game.JobId)
+    hdr[#hdr + 1] = "# filter   : " .. table.concat(CFG.keywords, ", ")
+    hdr[#hdr + 1] = "# format   : time | TAG | Class | path | method | (args) [=> (ret)]"
+    hdr[#hdr + 1] = "# tags     : FIRE FireServer / INVOKE InvokeServer (=> return) / RECV OnClientEvent / PROMPT prompt trigger / ARCH discovered"
+    hdr[#hdr + 1] = "# note     : RECV catches OnClientEvent connections made AFTER script load"
+    hdr[#hdr + 1] = "# ---"
+    local header_txt = table.concat(hdr, "\n") .. "\n"
+
+    if LOG.append_ok then
+        if pcall(writefile, LOG.file, header_txt) then
+            LOG.header_done = true
+            LOG.bytes = #header_txt
+        else
+            LOG.append_ok = false
+            LOG.pending[#LOG.pending + 1] = header_txt
+            LOG.bytes = #header_txt
+        end
+    else
+        LOG.pending[#LOG.pending + 1] = header_txt
+        LOG.bytes = #header_txt
+    end
+
+    spawn_arch_scan()
+end
+
+local function stop_logger()
+    if not LOG.on then return end
+    LOG.on = false
+    flush_log()
+
+    local lines = {}
+    lines[#lines + 1] = "# ---"
+    local cparts = {}
+    for k, v in pairs(LOG.counts) do cparts[#cparts + 1] = k .. "=" .. v end
+    table.sort(cparts)
+    lines[#lines + 1] = "# summary : " .. (#cparts > 0 and table.concat(cparts, " ") or "no events")
+    local rc = 0
+    for _ in pairs(LOG.remotes) do rc = rc + 1 end
+    lines[#lines + 1] = "# remotes : " .. rc .. " matched paths in traffic"
+    lines[#lines + 1] = string.format("# stopped : %s (%.1fs)", now_str(), os.clock() - LOG.t0)
+    local foot = table.concat(lines, "\n") .. "\n"
+
+    if LOG.append_ok and LOG.header_done then
+        pcall(appendfile, LOG.file, foot)
+        LOG.bytes = LOG.bytes + #foot
+    else
+        LOG.pending[#LOG.pending + 1] = foot
+        local all = table.concat(LOG.pending)
+        if pcall(writefile, LOG.file, all) then
+            LOG.bytes = #all
+            LOG.pending = {}
+        end
+    end
+
+    if LOG.flush_cb then pcall(LOG.flush_cb) end
+end
+
+--=============================================================================
+-- event recorder
+--=============================================================================
+local function record_event(tag, inst, meth, args_pack, ret_pack)
+    if not LOG.on then return end
+    local okc, cls = pcall(function() return inst.ClassName end)
+    if not okc then cls = "?" end
+    local okp, path = pcall(path_of, inst)
+    if not okp then path = "?" end
+
+    local parts = {}
+    if args_pack then
+        for i = 1, args_pack.n or 0 do parts[i] = ser_arg(args_pack[i], 0) end
+    end
+
+    local line = stamp() .. " | " .. tag .. " | " .. cls .. " | " .. path ..
+        " | " .. meth .. " | (" .. table.concat(parts, ", ") .. ")"
+
+    if ret_pack and (ret_pack.n or 0) > 0 then
+        local rp = {}
+        for i = 1, ret_pack.n do rp[i] = ser_arg(ret_pack[i], 0) end
+        line = line .. " => (" .. table.concat(rp, ", ") .. ")"
+    end
+
+    enqueue(tag, line)
+    LOG.remotes[path] = true
+end
+
+--=============================================================================
+-- hooks  (__namecall FireServer/InvokeServer/Connect  +  __index OnClientEvent)
+--=============================================================================
+local HOOKS = { installed = false, err = nil }
+local orig_namecall, orig_index
+local signal_map = setmetatable({}, { __mode = "k" })
+
+local function ncc(fn)
+    if type(newcclosure) == "function" then
+        local ok, r = pcall(newcclosure, fn)
+        if ok and type(r) == "function" then return r end
+    end
+    return fn
+end
+
+local function method_of()
+    if type(getnamecallmethod) == "function" then
+        local ok, m = pcall(getnamecallmethod)
+        if ok and type(m) == "string" then return m end
+    end
+    return nil
+end
+
+local function namecall_stub(self, ...)
+    local method = method_of()
+    if method == nil then return orig_namecall(self, ...) end
+
+    if method == "Connect" then
+        local remote = signal_map[self]
+        if remote then
+            local fn = ...
+            if type(fn) == "function" then
+                local wrapped = ncc(function(...)
+                    if LOG.on then
+                        pcall(record_event, "RECV", remote, "OnClientEvent", pack(...), nil)
+                    end
+                    return fn(...)
+                end)
+                return orig_namecall(self, wrapped)
+            end
+        end
+        return orig_namecall(self, ...)
+    end
+
+    if method == "FireServer" or method == "Fire" then
+        if LOG.on and typeof(self) == "Instance" then
+            local okt, t = pcall(is_target, self)
+            if okt and t then
+                pcall(record_event, "FIRE", self, method, pack(...), nil)
+            end
+        end
+        return orig_namecall(self, ...)
+    end
+
+    if method == "InvokeServer" or method == "Invoke" then
+        local results = pack(orig_namecall(self, ...))
+        if LOG.on and typeof(self) == "Instance" then
+            local okt, t = pcall(is_target, self)
+            if okt and t then
+                pcall(record_event, "INVOKE", self, method, pack(...), results)
+            end
+        end
+        return unpack_fn(results, 1, results.n)
+    end
+
+    return orig_namecall(self, ...)
+end
+
+local function index_stub(self, key)
+    local v = orig_index(self, key)
+    if key == "OnClientEvent" then
+        if typeof(v) == "RBXScriptSignal" and typeof(self) == "Instance" then
+            local okt, t = pcall(is_target, self)
+            if okt and t then
+                signal_map[v] = self
+            end
+        end
+    end
+    return v
+end
+
+local function install_hooks()
+    if HOOKS.installed then return true end
+
+    local mt = nil
+    if type(getrawmetatable) == "function" then
+        local ok, r = pcall(getrawmetatable, game)
+        if ok then mt = r end
+    end
+    if mt == nil then mt = getmetatable(game) end
+
+    if mt then
+        orig_namecall = mt.__namecall
+        orig_index = mt.__index
+        if type(orig_namecall) ~= "function" or type(orig_index) ~= "function" then
+            HOOKS.err = "metamethods missing"
+            return false
+        end
+        local okw = pcall(function()
+            if type(setreadonly) == "function" then pcall(setreadonly, mt, false) end
+            mt.__namecall = ncc(namecall_stub)
+            mt.__index = ncc(index_stub)
+            if type(setreadonly) == "function" then pcall(setreadonly, mt, true) end
+        end)
+        if not okw then
+            HOOKS.err = "metatable write failed"
+            return false
+        end
+        HOOKS.installed = true
+        return true
+    end
+
+    if type(hookmetamethod) == "function" then
+        local okn, on = pcall(hookmetamethod, game, "__namecall",
+            ncc(function(self, ...) return namecall_stub(self, ...) end))
+        local oki, oi = pcall(hookmetamethod, game, "__index",
+            ncc(function(self, k) return index_stub(self, k) end))
+        if okn and oki then
+            orig_namecall, orig_index = on, oi
+            HOOKS.installed = true
+            return true
+        end
+        HOOKS.err = "hookmetamethod failed"
+        return false
+    end
+
+    HOOKS.err = "no hook api"
+    return false
+end
+
+local function install_prompt_hooks()
+    if type(fireproximityprompt) == "function" then
+        local old_fpp = fireproximityprompt
+        local wrapped = ncc(function(prompt, ...)
+            if LOG.on and prompt ~= nil then
+                local okt, t = pcall(is_target, prompt)
+                if okt and t then
+                    local a = pack("")
+                    local ok1, at = pcall(function() return prompt.ActionText end)
+                    local ok2, ot = pcall(function() return prompt.ObjectText end)
+                    a = pack(ok1 and at or "", ok2 and ot or "")
+                    pcall(record_event, "PROMPT", prompt, "fireproximityprompt", a, nil)
+                end
+            end
+            return old_fpp(prompt, ...)
+        end)
+        pcall(function() fireproximityprompt = wrapped end)
+    end
+
+    local okp, pps = pcall(function() return game:GetService("ProximityPromptService") end)
+    if okp and pps then
+        pcall(function()
+            pps.PromptTriggered:Connect(function(prompt, plr)
+                if not LOG.on or prompt == nil then return end
+                local okt, t = pcall(is_target, prompt)
+                if not (okt and t) then
+                    local par = prompt.Parent
+                    if par then
+                        local ok2, t2 = pcall(is_target, par)
+                        t = ok2 and t2
+                    end
+                end
+                if t then
+                    local ok1, at = pcall(function() return prompt.ActionText end)
+                    local ok2, ot = pcall(function() return prompt.ObjectText end)
+                    local a = pack(ok1 and at or "", ok2 and ot or "", plr and plr.Name or "?")
+                    pcall(record_event, "PROMPT", prompt, "Triggered", a, nil)
+                end
+            end)
+        end)
+    end
+end
+
+--=============================================================================
+-- dashboard + floating logo (separate ScreenGui)
 --=============================================================================
 local function make_dashboard(opts)
     opts = opts or {}
@@ -355,15 +619,14 @@ local function make_dashboard(opts)
         return g
     end
 
-    local gui = new_gui("ARC_SUITE", 999999)
+    local gui = new_gui("ARC_LOG", 999999)
     local logo_gui = new_gui("ARC_LOGO", 1000000)
 
     local cam = workspace.CurrentCamera
     local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
     local W = math.min(opts.width or 470, math.max(280, vp.X - 12))
-    local H = math.min(opts.height or 500, math.max(240, vp.Y - 12))
+    local H = math.min(opts.height or 440, math.max(240, vp.Y - 12))
 
-    -- window -----------------------------------------------------------------
     local root = Instance.new("Frame")
     root.Name = "Window"
     root.Size = UDim2.fromOffset(W, H)
@@ -374,16 +637,16 @@ local function make_dashboard(opts)
     root.ClipsDescendants = true
     root.Parent = gui
 
-    local root_corner = Instance.new("UICorner")
-    root_corner.CornerRadius = UDim.new(0, 14)
-    root_corner.Parent = root
+    local rc = Instance.new("UICorner")
+    rc.CornerRadius = UDim.new(0, 14)
+    rc.Parent = root
 
-    local root_stroke = Instance.new("UIStroke")
-    root_stroke.Thickness = 1.5
-    root_stroke.Color = accent
-    root_stroke.Transparency = 0.25
-    root_stroke.Parent = root
-    reg(root_stroke, "Color")
+    local rs = Instance.new("UIStroke")
+    rs.Thickness = 1.5
+    rs.Color = accent
+    rs.Transparency = 0.25
+    rs.Parent = root
+    reg(rs, "Color")
 
     local header = Instance.new("Frame")
     header.Name = "Header"
@@ -404,7 +667,7 @@ local function make_dashboard(opts)
     title.Size = UDim2.new(1, -60, 0, 22)
     title.Position = UDim2.new(0, 14, 0, 6)
     title.BackgroundTransparency = 1
-    title.Text = opts.title or "ARCEUS // DUMP"
+    title.Text = opts.title or "ARCEUS"
     title.TextColor3 = TXT
     title.Font = Enum.Font.GothamBold
     title.TextSize = 15
@@ -415,7 +678,7 @@ local function make_dashboard(opts)
     sub.Size = UDim2.new(1, -60, 0, 14)
     sub.Position = UDim2.new(0, 14, 0, 26)
     sub.BackgroundTransparency = 1
-    sub.Text = opts.subtitle or "single-file replicator"
+    sub.Text = opts.subtitle or "dashboard"
     sub.TextColor3 = MUTED
     sub.Font = Enum.Font.Gotham
     sub.TextSize = 10
@@ -450,7 +713,6 @@ local function make_dashboard(opts)
     grip.AutoButtonColor = false
     grip.Parent = root
 
-    -- content ----------------------------------------------------------------
     local content = Instance.new("ScrollingFrame")
     content.Name = "Content"
     content.Size = UDim2.new(1, 0, 1, -46)
@@ -475,7 +737,6 @@ local function make_dashboard(opts)
     cp.PaddingBottom = UDim.new(0, 12)
     cp.Parent = content
 
-    -- widgets ----------------------------------------------------------------
     local function add_label(text, height)
         local lbl = Instance.new("TextLabel")
         lbl.Size = UDim2.new(1, -4, 0, height or 20)
@@ -524,36 +785,7 @@ local function make_dashboard(opts)
         return btn
     end
 
-    local function add_progress()
-        local bar = Instance.new("Frame")
-        bar.Size = UDim2.new(1, -4, 0, 12)
-        bar.BackgroundColor3 = ROW
-        bar.BorderSizePixel = 0
-        bar.Parent = content
-
-        local bc = Instance.new("UICorner")
-        bc.CornerRadius = UDim.new(0, 6)
-        bc.Parent = bar
-
-        local fill = Instance.new("Frame")
-        fill.Size = UDim2.new(0, 0, 1, 0)
-        fill.BackgroundColor3 = accent
-        fill.BorderSizePixel = 0
-        fill.Parent = bar
-
-        local fc = Instance.new("UICorner")
-        fc.CornerRadius = UDim.new(0, 6)
-        fc.Parent = fill
-        reg(fill, "BackgroundColor3")
-
-        return {
-            set = function(frac)
-                fill.Size = UDim2.new(math.clamp(frac or 0, 0, 1), 0, 1, 0)
-            end,
-        }
-    end
-
-    -- floating logo (separate gui, always visible, tap = hide/show window) ---
+    -- floating logo (separate gui)
     local logo = Instance.new("TextButton")
     logo.Name = "ArcLogo"
     logo.Size = UDim2.fromOffset(56, 56)
@@ -581,7 +813,7 @@ local function make_dashboard(opts)
     reg(ls, "Color")
     reg(logo, "TextColor3")
 
-    -- input (global, hit-tested) ----------------------------------------------
+    -- global input handling (hit-tested)
     local function in_rect(obj, pos)
         local a = obj.AbsolutePosition
         local s = obj.AbsoluteSize
@@ -591,7 +823,6 @@ local function make_dashboard(opts)
     local drag_target, drag_start, drag_pos, drag_moved = nil, nil, nil, false
     local logo_pressed = false
     local resizing, resize_start, resize_size = false, nil, nil
-
     local minimized = false
     local saved_size = root.Size
 
@@ -676,7 +907,7 @@ local function make_dashboard(opts)
         set_minimized(not minimized)
     end)
 
-    -- accent cycle + logo pulse -------------------------------------------------
+    -- accent cycle + logo pulse
     local function apply_accent(c)
         local info = TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
         for i = #targets, 1, -1 do
@@ -727,72 +958,69 @@ local function make_dashboard(opts)
         logo = logo,
         label = add_label,
         button = add_button,
-        progress = add_progress,
     }
 end
 
 --=============================================================================
--- app
+-- boot
 --=============================================================================
+install_hooks()
+install_prompt_hooks()
+
 local dash = make_dashboard({
-    title = "ARCEUS // DUMP",
-    subtitle = "single-file replicator v3",
+    title = "ARCEUS // SLEIGH LOG",
+    subtitle = "specialized traffic logger v4",
     width = 470,
-    height = 480,
+    height = 440,
 })
 
-dash.label("tap the 💠 logo (floating, draggable) to hide or show this window", 18)
-dash.label("<b>OUTPUT</b>  /storage/emulated/0/Arceus X/Workspace/" .. DUMP_CFG.out_file, 30)
+dash.label("tap the 💠 logo to hide or show this window · logo is draggable anywhere", 18)
+dash.label("<b>OUTPUT</b>  /storage/emulated/0/Arceus X/Workspace/" .. CFG.file, 30)
+dash.label("<b>FILTER</b>  " .. table.concat(CFG.keywords, ", ") ..
+    "  (name or ancestor, case-insensitive)", 30)
 
-local prog = dash.progress()
-local status = dash.label("idle", 58)
+local status_lbl = dash.label(
+    "idle — hooks: " .. (HOOKS.installed and "active" or ("FAILED (" .. tostring(HOOKS.err) .. ")")), 86)
 
-local dumping = false
-local cancel_requested = false
+dash.button("START LOG", function()
+    if LOG.on then
+        status_lbl.Text = "already logging"
+        return
+    end
+    start_logger()
+    status_lbl.Text = "logging ... filter: " .. table.concat(CFG.keywords, ",")
+end)
 
-local dump_btn
-dump_btn = dash.button("DUMP ALL", function()
-    if dumping then return end
-    dumping = true
-    cancel_requested = false
-    dump_btn.Text = "DUMPING..."
-    prog.set(0)
-    status.Text = "walking game tree ..."
+dash.button("STOP LOG", function()
+    if not LOG.on then
+        status_lbl.Text = "not logging"
+        return
+    end
+    stop_logger()
+end)
 
-    task.spawn(function()
-        local t0 = os.clock()
-        local ok, res = pcall(run_dump, DUMP_CFG, function(records, bytes)
-            status.Text = string.format("records: %d · written: %.1f KB", records, bytes / 1024)
-            prog.set(math.min(0.97, records / 40000))
-        end, function() return cancel_requested end)
+LOG.flush_cb = function()
+    local c = {}
+    for k, v in pairs(LOG.counts) do c[#c + 1] = k .. "=" .. v end
+    table.sort(c)
+    local rc = 0
+    for _ in pairs(LOG.remotes) do rc = rc + 1 end
+    status_lbl.Text = string.format("%s · %d lines · %.1f KB · remotes %d\n%s",
+        LOG.on and "live" or "stopped", LOG.records, LOG.bytes / 1024, rc,
+        table.concat(c, " "))
+end
 
-        dumping = false
-        dump_btn.Text = "DUMP ALL"
-
-        if ok and type(res) == "table" then
-            local secs = os.clock() - t0
-            local tail = ""
-            if res.cancelled then tail = tail .. " · cancelled" end
-            if res.cap_hit then tail = tail .. " · CAP HIT" end
-            status.Text = string.format(
-                "%s\n%d records · %.1f KB · %.1fs%s\nmode: %s",
-                res.file, res.records, res.bytes / 1024, secs, tail,
-                res.append_mode and "append stream" or "single write")
-            prog.set(1)
-        else
-            status.Text = "error: " .. tostring(res)
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if LOG.on then
+            pcall(flush_log)
+            if LOG.bytes > CFG.soft_cap_mb * 1024 * 1024 then
+                pcall(stop_logger)
+            end
         end
-    end)
+    end
 end)
 
-dash.button("STOP", function()
-    if dumping then cancel_requested = true end
-end)
-
-dash.label(
-    "line: id<TAB>parent<TAB>Class<TAB>Name<TAB>props\n" ..
-    "props: P=pos;S=size;A=anchored;C=collide;T=transparency;M=material;SH=shape;MID=meshid;TX=texture;HP/MH/WS/JP=humanoid;V=value;AT/OD/HD/MD/EN=prompt;DIS=script\n" ..
-    "id 0 = game root; parent 0 = child of game. whole file is overwritten every run.",
-    70)
-
-print("[ARC] dump v3 ready — dashboard + floating logo up")
+print("[ARC] sleigh logger v4 ready — hooks " ..
+    (HOOKS.installed and "active" or ("FAILED: " .. tostring(HOOKS.err))))
