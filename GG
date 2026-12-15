@@ -1,0 +1,151 @@
+-- // SleighRun Auto-Win Framework
+-- Language: Luau | Target: Roblox Client | Runtime: Sleigh Run Event
+
+local SleighRun = {}
+SleighRun.__index = SleighRun
+
+-- Priority table derived from dump analysis
+SleighRun.PET_PRIORITY = {
+    ["Rainbow"] = 100,
+    ["Ruby"]    = 75,
+    ["Gold"]    = 50,
+    ["Silver"]  = 25,
+    [""]        = 1  -- Base/Normal
+}
+
+SleighRun.SIZE_MULTIPLIER = {
+    [10] = 4,  -- Huge
+    [5]  = 3,  -- Large
+    [3]  = 2,  -- Normal
+    [2]  = 1.5,-- Small
+    [1]  = 1   -- Tiny
+}
+
+function SleighRun.new()
+    local self = setmetatable({}, SleighRun)
+    self.ActiveModule = nil
+    self.TargetPet = nil
+    return self
+end
+
+-- Parse pet string format: "ID|Name|Mutation|Size|Income"
+function SleighRun:ParsePet(petString)
+    local parts = string.split(petString, "|")
+    if #parts < 4 then return nil end
+    
+    return {
+        Id = tonumber(parts[1]),
+        Name = parts[2],
+        Mutation = parts[3] or "",
+        Size = tonumber(parts[4]) or 1,
+        Income = tonumber(parts[5]) or 0
+    }
+end
+
+-- Score a pet for targeting priority
+function SleighRun:ScorePet(petData)
+    if not petData then return 0 end
+    local mutationScore = self.PET_PRIORITY[petData.Mutation] or 1
+    local sizeScore = self.SIZE_MULTIPLIER[petData.Size] or 1
+    return mutationScore * sizeScore * (petData.Income / 1000000) -- Normalize income
+end
+
+-- Detect active Sleigh Run minigame module
+function SleighRun:DetectActiveGame()
+    local clientEvents = game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts", true)
+    if not clientEvents then return nil end
+    
+    local sleighFolder = clientEvents:FindFirstChild("Client", true)
+        and clientEvents.Client:FindFirstChild("Events", true)
+        and clientEvents.Client.Events:FindFirstChild("SleighRun")
+    
+    if not sleighFolder then return nil end
+    
+    -- Check which submodule is currently loaded/active
+    for _, module in ipairs(sleighFolder:GetChildren()) do
+        if module:IsA("ModuleScript") and module:GetAttribute("Active") == true then
+            return module.Name
+        end
+    end
+    
+    -- Fallback: check ReplicatedStorage config for current game state
+    local config = game:GetService("ReplicatedStorage"):FindFirstChild("Shared", true)
+        and game.ReplicatedStorage.Shared:FindFirstChild("Events", true)
+        and game.ReplicatedStorage.Shared.Events:FindFirstChild("SleighRun", true)
+        and game.ReplicatedStorage.Shared.Events.SleighRun:FindFirstChild("GamesConfig")
+    
+    if config and config:IsA("ModuleScript") then
+        local ok, cfg = pcall(require, config)
+        if ok and cfg.CurrentGame then
+            return cfg.CurrentGame
+        end
+    end
+    
+    return nil
+end
+
+-- Main auto-target loop
+function SleighRun:AutoWin(targetMutation)
+    targetMutation = targetMutation or "Rainbow"
+    
+    while task.wait(0.1) do
+        local activeGame = self:DetectActiveGame()
+        if not activeGame then continue end
+        
+        -- Scan workspace for spawned pets/animals during event
+        local bestTarget = nil
+        local bestScore = 0
+        
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("Model") and obj:FindFirstChild("HumanoidRootPart") then
+                local petAttr = obj:GetAttribute("PetData") or obj:GetAttribute("AnimalData")
+                if petAttr then
+                    local pet = self:ParsePet(tostring(petAttr))
+                    local score = self:ScorePet(pet)
+                    
+                    if score > bestScore and (not targetMutation or pet.Mutation == targetMutation) then
+                        bestScore = score
+                        bestTarget = obj
+                    end
+                end
+            end
+        end
+        
+        if bestTarget then
+            self.TargetPet = bestTarget
+            -- Route to game-specific handler
+            if activeGame == "Shooter" then
+                self:_HandleShooter(bestTarget)
+            elseif activeGame == "GiftRush" then
+                self:_HandleGiftRush(bestTarget)
+            elseif activeGame == "DontWakeIt" then
+                self:_HandleDontWakeIt(bestTarget)
+            elseif activeGame == "WhereIsIt" then
+                self:_HandleWhereIsIt(bestTarget)
+            end
+        end
+    end
+end
+
+-- Placeholder handlers — fill with reverse-engineered remote calls
+function SleighRun:_HandleShooter(target)
+    -- Hook AimAssist module or fire ShootRemote with target CFrame
+    warn("[AUTO] Shooter: Locking onto " .. target.Name .. " | Score: " .. self:ScorePet(self:ParsePet(target:GetAttribute("PetData"))))
+end
+
+function SleighRun:_HandleGiftRush(target)
+    -- Teleport or pathfind to high-value gift near target pet
+    warn("[AUTO] GiftRush: Prioritizing zone near " .. target.Name)
+end
+
+function SleighRun:_HandleDontWakeIt(target)
+    -- Calculate safe radius based on pet size/mutation, move accordingly
+    warn("[AUTO] DontWakeIt: Avoiding " .. target.Name .. " wake radius")
+end
+
+function SleighRun:_HandleWhereIsIt(target)
+    -- Highlight or auto-click hidden object associated with high-tier pet
+    warn("[AUTO] WhereIsIt: Revealing " .. target.Name .. " location")
+end
+
+return SleighRun
