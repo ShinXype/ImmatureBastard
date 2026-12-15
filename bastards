@@ -1,1 +1,3434 @@
 
+--[[
+    MULTIVERSE // ADMIN CONSOLE v7.2
+    Language : Lua (Luau) — Roblox
+    File     : multiverse_admin_v72.lua
+    Runtime  : executor, or LocalScript under StarterPlayerScripts
+    Target   : generic — zero game-specific features
+
+    v7.2 CHANGES
+      [NEW]  World Spy — Admin Console, second section.
+             • Remote Spy: hooks FireServer / InvokeServer via
+               hookmetamethod("__namecall"). Per-remote call count,
+               arg-type signatures, last arg sample, last return.
+             • Incoming Spy: wraps OnClientEvent / OnClientInvoke on
+               access, records server→client payloads.
+             • Scan Remotes: walks Workspace + ReplicatedStorage +
+               ReplicatedFirst for RemoteEvent / RemoteFunction.
+             • Copy Remote Report / Call Log / Actor Report / Scripts
+               (decompile client scripts when decompile() exists) /
+               Copy All (Everything) — one master dump.
+      [FIXED]  World Scanner
+             • excludes its own dashboard GUI from results.
+             • ClickDetector distance reads parent position (was 0).
+             • no longer spams Error Console (stable dedupe message).
+             • range filter refreshes HRP lazily after respawn/death.
+             • processed queue fronts are compacted on long scans.
+             • drag no longer starts from title-bar buttons.
+             • notification column rescales with viewport changes.
+      [KEPT]   Error Console (v7.0 behavior), window shell, widget
+               library, hidden auto-FPS.
+
+    v7.1 CHANGES
+      [NEW]  World Scanner — Universal. Budgeted traversal of Workspace /
+             ReplicatedStorage / ReplicatedFirst / Lighting / StarterGui /
+             StarterPack / LocalPlayer. Totals, class counts, keyword
+             buckets, ProximityPrompts, ClickDetectors, SpawnLocations,
+             BillboardGui texts, GUI button texts, GUI label texts,
+             ValueBase values, attribute names (+ samples aggressive),
+             top-level storage listings.
+      [NEW]  Controls — Scan World toggle, Aggressive toggle, Whole Place
+             toggle, Range slider, Tick Budget slider, Rescan Interval,
+             Scan Now / Copy All Data / Clear Data.
+      [KEPT]  Error Console + window shell + widget library.
+
+    v7.0 CHANGES — full strip
+      [REMOVED] Every Shoot An Animal feature.
+      [KEPT]    Admin Console → Error Console only.
+]]
+
+local Players         = game:GetService("Players")
+local UIS             = game:GetService("UserInputService")
+local RunService      = game:GetService("RunService")
+local TweenService    = game:GetService("TweenService")
+local Lighting        = game:GetService("Lighting")
+local HttpService     = game:GetService("HttpService")
+local LogService      = game:GetService("LogService")
+local CollectionService = game:GetService("CollectionService")
+
+local LocalPlayer = Players.LocalPlayer
+
+do
+    local deadline = os.clock() + 10
+    while os.clock() < deadline do
+        local cam = workspace.CurrentCamera
+        if cam and cam.ViewportSize.X >= 200 and cam.ViewportSize.Y >= 160 then
+            break
+        end
+        task.wait(0.1)
+    end
+end
+
+-- ================================================================
+-- hidden auto fps — always on, no UI
+-- ================================================================
+pcall(function()
+    local s = settings()
+    if s and s.Rendering then
+        s.Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end
+end)
+pcall(function() Lighting.GlobalShadows = false end)
+pcall(function()
+    if Lighting.FogEnd and Lighting.FogEnd < 8000 then
+        Lighting.FogEnd = 8000
+    end
+end)
+
+-- ================================================================
+-- helpers
+-- ================================================================
+local function make(class, props, parent)
+    local inst = Instance.new(class)
+    for prop, value in pairs(props or {}) do
+        inst[prop] = value
+    end
+    if parent then inst.Parent = parent end
+    return inst
+end
+
+local function tween(inst, goal, time, style)
+    local runner = TweenService:Create(
+        inst,
+        TweenInfo.new(time or 0.18, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        goal
+    )
+    runner:Play()
+    return runner
+end
+
+local function round(inst, radius)
+    return make("UICorner", { CornerRadius = UDim.new(0, radius or 8) }, inst)
+end
+
+local function stroke(inst, color, thickness, transparency)
+    return make("UIStroke", {
+        Color = color or Color3.fromRGB(40, 46, 58),
+        Thickness = thickness or 1,
+        Transparency = transparency or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, inst)
+end
+
+local function viewport()
+    local cam = workspace.CurrentCamera
+    if cam then
+        local vp = cam.ViewportSize
+        if vp.X >= 100 and vp.Y >= 100 then return vp end
+    end
+    local ok, vp = pcall(function()
+        return game:GetService("GuiService"):GetScreenResolution()
+    end)
+    if ok and typeof(vp) == "Vector2" and vp.X >= 100 then return vp end
+    return Vector2.new(1280, 720)
+end
+
+local is_touch = UIS.TouchEnabled and not UIS.MouseEnabled
+
+local function player_gui()
+    local ok, pg = pcall(function()
+        return LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            or LocalPlayer:WaitForChild("PlayerGui", 5)
+    end)
+    if ok and pg then return pg end
+    return nil
+end
+
+local function container_accepts(container)
+    local probe = Instance.new("Folder")
+    local ok = pcall(function() probe.Parent = container end)
+    pcall(function() probe:Destroy() end)
+    return ok
+end
+
+-- CoreGui first: the game cannot clear it on respawn or dimension change
+local function resolve_parent()
+    local okc, core = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if okc and core and container_accepts(core) then
+        return core
+    end
+    local ok, hui = pcall(function()
+        return gethui and gethui() or nil
+    end)
+    if ok and hui and container_accepts(hui) then
+        return hui
+    end
+    local pg = player_gui()
+    if pg then return pg end
+    return Instance.new("Folder")
+end
+
+-- ================================================================
+-- error console state
+-- ================================================================
+local console_state = { entries = {}, max = 400, refresh = nil, dirty = false }
+local capture_game_errors = true
+
+local function timestr()
+    local ok, s = pcall(function() return os.date("%H:%M:%S") end)
+    if ok and s then return s end
+    return string.format("%.2f", os.clock() % 100000)
+end
+
+task.spawn(function()
+    while true do
+        task.wait(0.45)
+        if console_state.dirty and console_state.refresh then
+            console_state.dirty = false
+            pcall(console_state.refresh)
+        end
+    end
+end)
+
+-- Identical (scope, message) pairs collapse anywhere in the log, not only
+-- at the tail — they share one ×N counter.
+local function log_error(scope, message)
+    scope = tostring(scope or "?")
+    message = tostring(message or "")
+    if #message > 240 then
+        message = message:sub(1, 240) .. " …"
+    end
+    local entries = console_state.entries
+    for i = #entries, 1, -1 do
+        local e = entries[i]
+        if e.scope == scope and e.msg == message then
+            e.n += 1
+            e.t = timestr()
+            console_state.dirty = true
+            return
+        end
+    end
+    entries[#entries + 1] = { t = timestr(), scope = scope, msg = message, n = 1 }
+    if #entries > console_state.max then
+        table.remove(entries, 1)
+    end
+    console_state.dirty = true
+end
+
+local function console_entry_line(e)
+    local suffix = (e.n and e.n > 1) and ("  ×" .. tostring(e.n)) or ""
+    return string.format("%s [%s] %s%s", e.t, e.scope, e.msg, suffix)
+end
+
+pcall(function()
+    LogService.MessageOut:Connect(function(message, mtype)
+        if mtype == Enum.MessageType.MessageError and capture_game_errors then
+            local s = tostring(message)
+            if s ~= "" and not s:find("[multiverse]", 1, true) then
+                log_error("game", s)
+            end
+        end
+    end)
+end)
+
+-- ================================================================
+-- window
+-- ================================================================
+local function create_window()
+    local Pal = {
+        black  = Color3.fromRGB(6, 7, 10),
+        panel  = Color3.fromRGB(13, 15, 20),
+        panel2 = Color3.fromRGB(20, 23, 30),
+        line   = Color3.fromRGB(40, 46, 58),
+        text   = Color3.fromRGB(234, 241, 250),
+        dim    = Color3.fromRGB(124, 136, 158),
+        red    = Color3.fromRGB(255, 74, 92),
+    }
+
+    local accent_names  = { "Red", "Blue", "Green", "Purple" }
+    local accent_colors = {
+        Red    = Color3.fromRGB(255, 70, 88),
+        Blue   = Color3.fromRGB(74, 130, 255),
+        Green  = Color3.fromRGB(80, 230, 140),
+        Purple = Color3.fromRGB(170, 100, 255),
+    }
+    local last_pick = accent_names[math.random(1, #accent_names)]
+    local Accent    = accent_colors[last_pick]
+
+    local palettes = {
+        Red    = { accent = accent_colors.Red },
+        Blue   = { accent = accent_colors.Blue },
+        Green  = { accent = accent_colors.Green },
+        Purple = { accent = accent_colors.Purple },
+    }
+
+    local accent_slots = {}
+    local accent_hooks = {}
+    local accent_anim  = { from = Accent, to = Accent, time = 1, dur = 0.6 }
+
+    local function paint(entry)
+        local color = Accent
+        if entry.mode == "dim" then
+            color = Accent:Lerp(Pal.black, 0.55)
+        elseif entry.mode == "bright" then
+            color = Accent:Lerp(Color3.new(1, 1, 1), 0.45)
+        elseif entry.mode == "faint" then
+            color = Accent:Lerp(Pal.black, 0.82)
+        end
+        pcall(function()
+            entry.inst[entry.prop] = color
+        end)
+    end
+
+    local function accent(inst, prop, mode)
+        local entry = { inst = inst, prop = prop, mode = mode or "solid" }
+        accent_slots[#accent_slots + 1] = entry
+        paint(entry)
+        return inst
+    end
+
+    local function on_accent(fn)
+        accent_hooks[#accent_hooks + 1] = fn
+        pcall(fn)
+    end
+
+    local function set_accent(color, instant)
+        if instant then
+            Accent = color
+            accent_anim.from = color
+            accent_anim.to = color
+            accent_anim.time = 1
+            for _, entry in ipairs(accent_slots) do paint(entry) end
+            for _, fn in ipairs(accent_hooks) do pcall(fn) end
+        else
+            accent_anim.from = Accent
+            accent_anim.to = color
+            accent_anim.time = 0
+        end
+    end
+
+    local library = {
+        flags = {},
+        setters = {},
+        awaiting_bind = false,
+    }
+
+    local state = {
+        x = 0, y = 0,
+        w = 470, h = 330,
+        scale = 1,
+        minimized = false,
+        hidden = false,
+        autofit = true,
+    }
+
+    local MIN_W, MIN_H = 280, 190
+    local MAX_W, MAX_H = 820, 660
+
+    do
+        local vp = viewport()
+        if vp.X < 520 or vp.Y < 420 or is_touch then
+            state.w, state.h = 360, 270
+        elseif vp.X < 900 then
+            state.w, state.h = 420, 306
+        end
+    end
+
+    local main
+    local main_scale
+
+    local function rendered_size()
+        return Vector2.new(state.w * state.scale, state.h * state.scale)
+    end
+
+    local function clamp_offsets()
+        local vp = viewport()
+        local r = rendered_size()
+        local m = 6
+        local max_x = math.max(0, vp.X / 2 - r.X / 2 - m)
+        local max_y = math.max(0, vp.Y / 2 - r.Y / 2 - m)
+        state.x = math.clamp(state.x, -max_x, max_x)
+        state.y = math.clamp(state.y, -max_y, max_y)
+    end
+
+    local function push_position()
+        if not main then return end
+        main.Position = UDim2.new(0.5, state.x, 0.5, state.y)
+    end
+
+    local function push_size()
+        if not main then return end
+        main.Size = UDim2.fromOffset(state.w, state.h)
+    end
+
+    local gui_parent = resolve_parent()
+
+    local gui = make("ScreenGui", {
+        Name = "MultiverseDashboard",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = 99999,
+        Enabled = true,
+    }, gui_parent)
+
+    main = make("Frame", {
+        Name = "Main",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0.5, 0, 0.5, 0),
+        Size = UDim2.fromOffset(state.w, state.h),
+        BackgroundColor3 = Pal.black,
+        BorderSizePixel = 0,
+        ClipsDescendants = false,
+        Active = true,
+    }, gui)
+    round(main, 13)
+
+    main_scale = make("UIScale", { Scale = 1 }, main)
+
+    local halo = make("Frame", {
+        Name = "Halo",
+        Position = UDim2.new(0, -7, 0, -7),
+        Size = UDim2.new(1, 14, 1, 14),
+        BackgroundColor3 = Accent,
+        BackgroundTransparency = 0.86,
+        BorderSizePixel = 0,
+        ZIndex = 0,
+    }, main)
+    round(halo, 19)
+    accent(halo, "BackgroundColor3", "dim")
+    make("UIGradient", {
+        Rotation = 90,
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0.0, 0.30),
+            NumberSequenceKeypoint.new(0.5, 0.92),
+            NumberSequenceKeypoint.new(1.0, 0.30),
+        }),
+    }, halo)
+
+    local shell = make("Frame", {
+        Name = "Shell",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Pal.black,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        ZIndex = 1,
+    }, main)
+    round(shell, 13)
+    local shell_stroke = stroke(shell, Accent, 1, 0.45)
+    accent(shell_stroke, "Color")
+
+    local title_h = is_touch and 46 or 44
+    local topbar = make("Frame", {
+        Name = "TopBar",
+        Size = UDim2.new(1, 0, 0, title_h),
+        BackgroundColor3 = Pal.panel,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, shell)
+
+    local tint = make("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = Accent,
+        BackgroundTransparency = 0.93,
+        BorderSizePixel = 0,
+    }, topbar)
+    accent(tint, "BackgroundColor3", "faint")
+
+    local shine = make("UIGradient", {
+        Rotation = 0,
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0.00, 1.00),
+            NumberSequenceKeypoint.new(0.42, 0.84),
+            NumberSequenceKeypoint.new(0.50, 0.52),
+            NumberSequenceKeypoint.new(0.58, 0.84),
+            NumberSequenceKeypoint.new(1.00, 1.00),
+        }),
+    }, tint)
+
+    make("Frame", {
+        Size = UDim2.new(1, 0, 0, 1),
+        Position = UDim2.new(0, 0, 1, -1),
+        BackgroundColor3 = Pal.line,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, topbar)
+
+    local logo_box_s = is_touch and 24 or 22
+    local logo_box = make("Frame", {
+        Size = UDim2.fromOffset(logo_box_s, logo_box_s),
+        Position = UDim2.new(0, 12, 0.5, -logo_box_s / 2),
+        BackgroundColor3 = Pal.panel2,
+        BorderSizePixel = 0,
+        ZIndex = 4,
+    }, topbar)
+    round(logo_box, 6)
+
+    local title_diamond_s = math.floor(logo_box_s * 0.5)
+    local title_diamond = make("Frame", {
+        Size = UDim2.fromOffset(title_diamond_s, title_diamond_s),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Rotation = 45,
+        BackgroundColor3 = Accent,
+        BorderSizePixel = 0,
+        ZIndex = 5,
+    }, logo_box)
+    round(title_diamond, 2)
+    accent(title_diamond, "BackgroundColor3")
+
+    local title_inner_s = math.max(3, math.floor(title_diamond_s * 0.38))
+    local title_inner = make("Frame", {
+        Size = UDim2.fromOffset(title_inner_s, title_inner_s),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Rotation = -45,
+        BackgroundColor3 = Pal.black,
+        BorderSizePixel = 0,
+        ZIndex = 5,
+    }, title_diamond)
+    round(title_inner, math.floor(title_inner_s / 2))
+
+    make("TextLabel", {
+        Position = UDim2.new(0, 12 + logo_box_s + 10, 0, 0),
+        Size = UDim2.new(1, -170, 1, 0),
+        BackgroundTransparency = 1,
+        RichText = true,
+        Text = 'MULTIVERSE <font color="#5A6272">// ADMIN</font>',
+        Font = Enum.Font.GothamBold,
+        TextSize = is_touch and 12 or 13,
+        TextColor3 = Pal.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        ZIndex = 4,
+    }, topbar)
+
+    local ctrl_s = is_touch and 32 or 25
+    local function window_control(glyph, x_off, hover)
+        local btn = make("TextButton", {
+            Size = UDim2.fromOffset(ctrl_s, ctrl_s),
+            Position = UDim2.new(1, x_off, 0.5, -ctrl_s / 2),
+            BackgroundColor3 = hover,
+            BackgroundTransparency = 1,
+            Text = glyph,
+            Font = Enum.Font.GothamBold,
+            TextSize = is_touch and 15 or 13,
+            TextColor3 = Pal.dim,
+            AutoButtonColor = false,
+            ZIndex = 5,
+        }, topbar)
+        round(btn, 7)
+        btn.MouseEnter:Connect(function()
+            btn.BackgroundTransparency = 0
+            btn.TextColor3 = Pal.text
+        end)
+        btn.MouseLeave:Connect(function()
+            btn.BackgroundTransparency = 1
+            btn.TextColor3 = Pal.dim
+        end)
+        return btn
+    end
+
+    local minimize_btn = window_control("−", -(ctrl_s + 8) - ctrl_s, Pal.panel2)
+    local hide_btn     = window_control("✕", -(ctrl_s + 8), Pal.red)
+
+    local pad = 10
+    local body_top = title_h + 8
+    local body_h = -body_top - 32
+
+    local sidebar = make("ScrollingFrame", {
+        Name = "Sidebar",
+        Position = UDim2.new(0, pad, 0, body_top),
+        Size = UDim2.new(0, 132, 1, body_h),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 2,
+        ScrollBarImageColor3 = Pal.line,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ZIndex = 2,
+    }, shell)
+    make("UIListLayout", {
+        Padding = UDim.new(0, 5),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, sidebar)
+
+    local content = make("Frame", {
+        Name = "Content",
+        Position = UDim2.new(0, pad + 132 + 10, 0, body_top),
+        Size = UDim2.new(1, -(pad * 2 + 132 + 10), 1, body_h),
+        BackgroundTransparency = 1,
+        ZIndex = 2,
+    }, shell)
+
+    local footer = make("Frame", {
+        Name = "Footer",
+        Position = UDim2.new(0, pad + 2, 1, -24),
+        Size = UDim2.new(1, -(pad * 2 + 34), 0, 16),
+        BackgroundTransparency = 1,
+        ZIndex = 3,
+    }, shell)
+
+    local footer_left = make("TextLabel", {
+        Size = UDim2.new(0, 220, 1, 0),
+        BackgroundTransparency = 1,
+        Text = "MULTIVERSE // v7.2",
+        Font = Enum.Font.GothamBold,
+        TextSize = 10,
+        TextColor3 = Pal.dim,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, footer)
+    accent(footer_left, "TextColor3", "dim")
+
+    local footer_right = make("TextLabel", {
+        Size = UDim2.new(0, 240, 1, 0),
+        Position = UDim2.new(1, -240, 0, 0),
+        BackgroundTransparency = 1,
+        Text = "",
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = Pal.dim,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, footer)
+
+    local grip_s = is_touch and 34 or 20
+    local grip = make("TextButton", {
+        Name = "ResizeGrip",
+        Size = UDim2.fromOffset(grip_s, grip_s),
+        Position = UDim2.new(1, -grip_s - 2, 1, -grip_s - 2),
+        BackgroundTransparency = 1,
+        Text = "◢",
+        Font = Enum.Font.GothamBold,
+        TextSize = is_touch and 14 or 11,
+        TextColor3 = Pal.dim,
+        AutoButtonColor = false,
+        ZIndex = 6,
+    }, shell)
+    grip.MouseEnter:Connect(function() grip.TextColor3 = Accent end)
+    grip.MouseLeave:Connect(function() grip.TextColor3 = Pal.dim end)
+
+    local logo_size = is_touch and 52 or 48
+    local logo_btn = make("TextButton", {
+        Name = "LogoDock",
+        AnchorPoint = Vector2.new(0, 0),
+        Position = UDim2.new(1, -18 - logo_size, 0, 18),
+        Size = UDim2.fromOffset(logo_size, logo_size),
+        BackgroundColor3 = Pal.panel,
+        BackgroundTransparency = 0.12,
+        Text = "",
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+        ZIndex = 45,
+        ClipsDescendants = false,
+    }, gui)
+    round(logo_btn, logo_size / 2)
+
+    local logo_stroke = stroke(logo_btn, Accent, 1.5, 0)
+    accent(logo_stroke, "Color")
+
+    local log_diamond_s = math.floor(logo_size * 0.44)
+    local log_diamond = make("Frame", {
+        Size = UDim2.fromOffset(log_diamond_s, log_diamond_s),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Rotation = 45,
+        BackgroundColor3 = Accent,
+        BorderSizePixel = 0,
+        ZIndex = 46,
+    }, logo_btn)
+    round(log_diamond, 3)
+    accent(log_diamond, "BackgroundColor3")
+
+    local log_dot_s = math.max(4, math.floor(log_diamond_s * 0.34))
+    local log_dot = make("Frame", {
+        Size = UDim2.fromOffset(log_dot_s, log_dot_s),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Rotation = -45,
+        BackgroundColor3 = Pal.black,
+        BorderSizePixel = 0,
+        ZIndex = 47,
+    }, log_diamond)
+    round(log_dot, math.floor(log_dot_s / 2))
+
+    logo_btn.MouseEnter:Connect(function()
+        tween(logo_btn, { BackgroundTransparency = 0 }, 0.15)
+    end)
+    logo_btn.MouseLeave:Connect(function()
+        tween(logo_btn, { BackgroundTransparency = 0.12 }, 0.15)
+    end)
+
+    local function refresh_footer()
+        footer_right.Text = string.format("%d×%d  •  %d%%",
+            state.w, state.h, math.floor(state.scale * 100 + 0.5))
+    end
+
+    local function reflow()
+        local sw = math.clamp(math.floor(state.w * 0.29), 96, 142)
+        sidebar.Size = UDim2.new(0, sw, 1, body_h)
+        content.Position = UDim2.new(0, pad + sw + 10, 0, body_top)
+        content.Size = UDim2.new(1, -(pad * 2 + sw + 10), 1, body_h)
+    end
+
+    local function apply_scale()
+        if state.autofit then
+            local vp = viewport()
+            local pad_px = is_touch and 12 or 24
+            local sx = (vp.X - pad_px * 2) / state.w
+            local sy = (vp.Y - pad_px * 2) / state.h
+            state.scale = math.clamp(math.min(sx, sy, 1), 0.38, 1)
+        else
+            state.scale = 1
+        end
+        main_scale.Scale = state.scale
+        clamp_offsets()
+        push_position()
+        refresh_footer()
+    end
+
+    local function set_size(w, h)
+        state.w = math.clamp(math.floor(w), MIN_W, MAX_W)
+        state.h = math.clamp(math.floor(h), MIN_H, MAX_H)
+        reflow()
+        apply_scale()
+        if state.minimized then
+            main.Size = UDim2.fromOffset(state.w, title_h)
+        else
+            push_size()
+        end
+    end
+
+    local function set_minimized(value)
+        if state.minimized == value then return end
+        state.minimized = value
+        local show = not value
+        sidebar.Visible = show
+        content.Visible = show
+        footer.Visible = show
+        grip.Visible = show
+        if value then
+            tween(main, { Size = UDim2.fromOffset(state.w, title_h) }, 0.22)
+        else
+            tween(main, { Size = UDim2.fromOffset(state.w, state.h) }, 0.22)
+        end
+        task.delay(0.26, function()
+            clamp_offsets()
+            push_position()
+        end)
+    end
+
+    local function set_hidden(value)
+        state.hidden = value
+        main.Visible = not value
+    end
+
+    local function set_autofit(value)
+        state.autofit = value
+        apply_scale()
+    end
+
+    local function reset_position()
+        state.x = 0
+        state.y = 0
+        push_position()
+    end
+
+    local function bind_drag(handle)
+        local dragging, start_input, start_x, start_y
+
+        handle.InputBegan:Connect(function(input)
+            if input.Target and input.Target:IsA("GuiButton") then return end
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                start_input = input.Position
+                start_x, start_y = state.x, state.y
+            end
+        end)
+
+        UIS.InputChanged:Connect(function(input)
+            if not dragging then return end
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement
+                and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            local delta = input.Position - start_input
+            state.x = start_x + delta.X
+            state.y = start_y + delta.Y
+            clamp_offsets()
+            push_position()
+        end)
+
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+    end
+
+    bind_drag(topbar)
+
+    do
+        local logo_dragging = false
+        local logo_moved = false
+        local logo_start_input
+        local logo_start_x, logo_start_y
+
+        logo_btn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                logo_dragging = true
+                logo_moved = false
+                logo_start_input = input.Position
+                logo_start_x = logo_btn.AbsolutePosition.X
+                logo_start_y = logo_btn.AbsolutePosition.Y
+            end
+        end)
+
+        UIS.InputChanged:Connect(function(input)
+            if not logo_dragging then return end
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement
+                and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            local delta = input.Position - logo_start_input
+            if delta.Magnitude > 5 then logo_moved = true end
+            local vp = viewport()
+            local tx = math.clamp(logo_start_x + delta.X, 4, vp.X - logo_size - 4)
+            local ty = math.clamp(logo_start_y + delta.Y, 4, vp.Y - logo_size - 4)
+            logo_btn.Position = UDim2.fromOffset(tx, ty)
+        end)
+
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                if logo_dragging and not logo_moved then
+                    set_hidden(not state.hidden)
+                end
+                logo_dragging = false
+            end
+        end)
+    end
+
+    do
+        local resizing, start_input, start_w, start_h, locked
+
+        grip.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                resizing = true
+                start_input = input.Position
+                start_w, start_h = state.w, state.h
+                locked = math.max(state.scale, 0.05)
+            end
+        end)
+
+        UIS.InputChanged:Connect(function(input)
+            if not resizing then return end
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement
+                and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            local delta = (input.Position - start_input) / locked
+            state.w = math.clamp(math.floor(start_w + delta.X), MIN_W, MAX_W)
+            state.h = math.clamp(math.floor(start_h + delta.Y), MIN_H, MAX_H)
+            if not state.minimized then
+                main.Size = UDim2.fromOffset(state.w, state.h)
+            end
+            reflow()
+            refresh_footer()
+        end)
+
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1
+                and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            if resizing then
+                resizing = false
+                apply_scale()
+            end
+        end)
+    end
+
+    minimize_btn.MouseButton1Click:Connect(function()
+        set_minimized(not state.minimized)
+    end)
+    hide_btn.MouseButton1Click:Connect(function()
+        set_hidden(true)
+    end)
+
+    task.spawn(function()
+        local acc = 0
+        local halo_acc = 0
+        while gui.Parent do
+            local dt = RunService.Heartbeat:Wait()
+            if not gui.Parent then break end
+
+            acc += dt
+            halo_acc += dt
+
+            if accent_anim.time < 1 then
+                accent_anim.time = math.clamp(accent_anim.time + dt / accent_anim.dur, 0, 1)
+                local t = accent_anim.time
+                local eased = t * t * (3 - 2 * t)
+                Accent = accent_anim.from:Lerp(accent_anim.to, eased)
+                for _, entry in ipairs(accent_slots) do paint(entry) end
+                if accent_anim.time >= 1 then
+                    Accent = accent_anim.to
+                    for _, entry in ipairs(accent_slots) do paint(entry) end
+                    for _, fn in ipairs(accent_hooks) do pcall(fn) end
+                end
+            end
+
+            if acc >= 0.05 then
+                local d = acc
+                acc = 0
+                shine.Rotation = (shine.Rotation + d * 24) % 360
+            end
+
+            if halo_acc >= 1 / 15 then
+                halo_acc = 0
+                local t = tick()
+                halo.BackgroundTransparency = 0.86 + math.sin(t * 1.6) * 0.05
+                shell_stroke.Transparency = 0.45 + math.sin(t * 1.6 + 1) * 0.18
+            end
+        end
+    end)
+
+    task.spawn(function()
+        while gui.Parent do
+            task.wait(8)
+            if not gui.Parent then break end
+            local pick
+            for _ = 1, 8 do
+                local candidate = accent_names[math.random(1, #accent_names)]
+                if candidate ~= last_pick then
+                    pick = candidate
+                    break
+                end
+            end
+            pick = pick or accent_names[1]
+            last_pick = pick
+            set_accent(accent_colors[pick], false)
+        end
+    end)
+
+    local notify_holder = make("Frame", {
+        Name = "Notifications",
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, -12, 0, 12),
+        Size = UDim2.new(0, is_touch and 236 or 264, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        ZIndex = 60,
+    }, gui)
+    make("UIListLayout", {
+        Padding = UDim.new(0, 7),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, notify_holder)
+    local notify_scale = make("UIScale", {
+        Scale = math.clamp(viewport().X / 900, 0.72, 1),
+    }, notify_holder)
+
+    local notify_n = 0
+    local function notify(title_text, body_text, seconds)
+        notify_n = notify_n + 1
+        seconds = seconds or 3.4
+
+        local card = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = Pal.panel,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            LayoutOrder = notify_n,
+        }, notify_holder)
+        round(card, 9)
+        local card_stroke = stroke(card, Pal.line, 1, 1)
+        make("UIPadding", {
+            PaddingTop = UDim.new(0, 8),
+            PaddingBottom = UDim.new(0, 9),
+            PaddingLeft = UDim.new(0, 10),
+            PaddingRight = UDim.new(0, 10),
+        }, card)
+        make("UIListLayout", {
+            Padding = UDim.new(0, 2),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, card)
+
+        local bar_row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 12),
+            BackgroundTransparency = 1,
+        }, card)
+        local bar = make("Frame", {
+            Size = UDim2.new(0, 3, 1, 0),
+            BackgroundColor3 = Accent,
+            BorderSizePixel = 0,
+            BackgroundTransparency = 1,
+        }, bar_row)
+        round(bar, 2)
+        accent(bar, "BackgroundColor3")
+
+        local head = make("TextLabel", {
+            Size = UDim2.new(1, -10, 1, 0),
+            Position = UDim2.new(0, 9, 0, 0),
+            BackgroundTransparency = 1,
+            Text = string.upper(tostring(title_text or "notify")),
+            Font = Enum.Font.GothamBold,
+            TextSize = 10,
+            TextColor3 = Accent,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTransparency = 1,
+        }, bar_row)
+        accent(head, "TextColor3")
+
+        local body = make("TextLabel", {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1,
+            Text = tostring(body_text or ""),
+            Font = Enum.Font.Gotham,
+            TextSize = 12,
+            TextColor3 = Pal.text,
+            TextWrapped = true,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Top,
+            TextTransparency = 1,
+        }, card)
+
+        tween(card, { BackgroundTransparency = 0 }, 0.16)
+        tween(card_stroke, { Transparency = 0 }, 0.16)
+        tween(bar, { BackgroundTransparency = 0 }, 0.16)
+        tween(head, { TextTransparency = 0 }, 0.16)
+        tween(body, { TextTransparency = 0 }, 0.16)
+
+        task.delay(seconds, function()
+            if not card.Parent then return end
+            tween(card, { BackgroundTransparency = 1 }, 0.22)
+            tween(card_stroke, { Transparency = 1 }, 0.22)
+            tween(bar, { BackgroundTransparency = 1 }, 0.22)
+            tween(head, { TextTransparency = 1 }, 0.22)
+            tween(body, { TextTransparency = 1 }, 0.22)
+            task.wait(0.26)
+            if card.Parent then card:Destroy() end
+        end)
+    end
+
+    local row_h = is_touch and 36 or 30
+
+    local function section(parent, title_text)
+        local box = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = Pal.panel,
+            BorderSizePixel = 0,
+        }, parent)
+        round(box, 10)
+        stroke(box, Pal.line, 1)
+        make("UIPadding", {
+            PaddingTop = UDim.new(0, 9),
+            PaddingBottom = UDim.new(0, 11),
+            PaddingLeft = UDim.new(0, 11),
+            PaddingRight = UDim.new(0, 11),
+        }, box)
+        make("UIListLayout", {
+            Padding = UDim.new(0, 9),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, box)
+
+        local head = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 12),
+            BackgroundTransparency = 1,
+        }, box)
+        local dash = make("Frame", {
+            Size = UDim2.new(0, 3, 0, 11),
+            BackgroundColor3 = Accent,
+            BorderSizePixel = 0,
+        }, head)
+        round(dash, 2)
+        accent(dash, "BackgroundColor3")
+        make("TextLabel", {
+            Size = UDim2.new(1, -10, 1, 0),
+            Position = UDim2.new(0, 9, 0, 0),
+            BackgroundTransparency = 1,
+            Text = string.upper(tostring(title_text or "section")),
+            Font = Enum.Font.GothamBold,
+            TextSize = 10,
+            TextColor3 = Pal.dim,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, head)
+        return box
+    end
+
+    local function toggle(parent, opts)
+        opts = opts or {}
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, row_h),
+            BackgroundTransparency = 1,
+        }, parent)
+        make("TextLabel", {
+            Size = UDim2.new(1, -50, 1, 0),
+            BackgroundTransparency = 1,
+            Text = opts.text or "Toggle",
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = Pal.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, row)
+
+        local sw = make("TextButton", {
+            Size = UDim2.new(0, 38, 0, 20),
+            Position = UDim2.new(1, -38, 0.5, -10),
+            BackgroundColor3 = Pal.panel2,
+            Text = "",
+            AutoButtonColor = false,
+            BorderSizePixel = 0,
+        }, row)
+        round(sw, 10)
+        stroke(sw, Pal.line, 1)
+
+        local dot = make("Frame", {
+            Size = UDim2.fromOffset(14, 14),
+            AnchorPoint = Vector2.new(0, 0.5),
+            Position = UDim2.new(0, 3, 0.5, 0),
+            BackgroundColor3 = Pal.dim,
+            BorderSizePixel = 0,
+        }, sw)
+        round(dot, 7)
+
+        local value = opts.default == true
+
+        local function set(v, silent)
+            value = v and true or false
+            if opts.flag then library.flags[opts.flag] = value end
+            tween(sw, { BackgroundColor3 = value and Accent or Pal.panel2 }, 0.16)
+            tween(dot, {
+                Position = UDim2.new(0, value and 21 or 3, 0.5, 0),
+                BackgroundColor3 = value and Color3.new(1, 1, 1) or Pal.dim,
+            }, 0.16)
+            if not silent and opts.callback then
+                local ok, err = pcall(opts.callback, value)
+                if not ok then
+                    log_error("toggle:" .. tostring(opts.flag or opts.text), err)
+                    warn("[multiverse] toggle: " .. tostring(err))
+                end
+            end
+        end
+
+        sw.MouseButton1Click:Connect(function() set(not value) end)
+        on_accent(function() if value then sw.BackgroundColor3 = Accent end end)
+
+        if opts.flag then
+            library.flags[opts.flag] = value
+            library.setters[opts.flag] = set
+        end
+        set(value, true)
+
+        return { frame = row, get = function() return value end, set = function(v) set(v) end }
+    end
+
+    local function slider(parent, opts)
+        opts = opts or {}
+        local lo = opts.min or 0
+        local hi = opts.max or 100
+        local inc = opts.step or 1
+        local value = opts.default or lo
+
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, row_h + 10),
+            BackgroundTransparency = 1,
+        }, parent)
+        make("TextLabel", {
+            Size = UDim2.new(1, -60, 0, 15),
+            BackgroundTransparency = 1,
+            Text = opts.text or "Slider",
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = Pal.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, row)
+        local vlabel = make("TextLabel", {
+            Size = UDim2.new(0, 56, 0, 15),
+            Position = UDim2.new(1, -56, 0, 0),
+            BackgroundTransparency = 1,
+            Text = tostring(value),
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextColor3 = Accent,
+            TextXAlignment = Enum.TextXAlignment.Right,
+        }, row)
+        accent(vlabel, "TextColor3")
+
+        local track = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 4),
+            Position = UDim2.new(0, 0, 0, row_h + 2),
+            BackgroundColor3 = Pal.panel2,
+            BorderSizePixel = 0,
+        }, row)
+        round(track, 2)
+
+        local fill = make("Frame", {
+            Size = UDim2.new(0, 0, 1, 0),
+            BackgroundColor3 = Accent,
+            BorderSizePixel = 0,
+        }, track)
+        round(fill, 2)
+        accent(fill, "BackgroundColor3")
+
+        local knob = make("Frame", {
+            Size = UDim2.fromOffset(11, 11),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0, 0, 0.5, 0),
+            BackgroundColor3 = Color3.new(1, 1, 1),
+            BorderSizePixel = 0,
+        }, track)
+        round(knob, 6)
+
+        local hit = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, is_touch and 26 or 18),
+            Position = UDim2.new(0, 0, 0, row_h - 6),
+            BackgroundTransparency = 1,
+            Text = "",
+        }, row)
+
+        local function render()
+            local alpha = (hi ~= lo) and math.clamp((value - lo) / (hi - lo), 0, 1) or 0
+            fill.Size = UDim2.new(alpha, 0, 1, 0)
+            knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+            vlabel.Text = tostring(value)
+        end
+
+        local function set(v, silent)
+            v = tonumber(v) or lo
+            if inc > 0 then
+                v = math.floor((v - lo) / inc + 0.5) * inc + lo
+            end
+            value = math.clamp(tonumber(string.format("%.3f", v)), lo, hi)
+            if opts.flag then library.flags[opts.flag] = value end
+            render()
+            if not silent and opts.callback then
+                local ok, err = pcall(opts.callback, value)
+                if not ok then
+                    log_error("slider:" .. tostring(opts.flag or opts.text), err)
+                    warn("[multiverse] slider: " .. tostring(err))
+                end
+            end
+        end
+
+        local dragging = false
+        local function from_input(input)
+            local rel = (input.Position.X - hit.AbsolutePosition.X) / math.max(hit.AbsoluteSize.X, 1)
+            set(lo + (hi - lo) * math.clamp(rel, 0, 1))
+        end
+
+        hit.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                from_input(input)
+            end
+        end)
+        UIS.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+                from_input(input)
+            end
+        end)
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+
+        if opts.flag then
+            library.flags[opts.flag] = value
+            library.setters[opts.flag] = set
+        end
+        set(value, true)
+
+        return { frame = row, get = function() return value end, set = function(v) set(v) end }
+    end
+
+    local function dropdown(parent, opts)
+        opts = opts or {}
+        local list = opts.options or {}
+        local list_h = 8 + #list * 26 + math.max(0, #list - 1) * 2
+
+        local wrap = make("Frame", {
+            Size = UDim2.new(1, 0, 0, row_h),
+            BackgroundTransparency = 1,
+            ClipsDescendants = true,
+        }, parent)
+
+        local header = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, row_h),
+            BackgroundColor3 = Pal.panel2,
+            Text = "",
+            AutoButtonColor = false,
+            BorderSizePixel = 0,
+        }, wrap)
+        round(header, 7)
+        local header_stroke = stroke(header, Pal.line, 1)
+
+        make("TextLabel", {
+            Size = UDim2.new(1, -110, 1, 0),
+            Position = UDim2.new(0, 10, 0, 0),
+            BackgroundTransparency = 1,
+            Text = opts.text or "Dropdown",
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = Pal.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, header)
+
+        local current = make("TextLabel", {
+            Size = UDim2.new(0, 76, 1, 0),
+            Position = UDim2.new(1, -92, 0, 0),
+            BackgroundTransparency = 1,
+            Text = tostring(opts.default or list[1] or ""),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = Pal.dim,
+            TextXAlignment = Enum.TextXAlignment.Right,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, header)
+
+        local arrow = make("TextLabel", {
+            Size = UDim2.new(0, 12, 1, 0),
+            Position = UDim2.new(1, -18, 0, 0),
+            BackgroundTransparency = 1,
+            Text = "▾",
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextColor3 = Pal.dim,
+        }, header)
+
+        local box = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0),
+            Position = UDim2.new(0, 0, 0, row_h + 2),
+            BackgroundColor3 = Pal.black,
+            BorderSizePixel = 0,
+            ClipsDescendants = true,
+        }, wrap)
+        round(box, 7)
+        stroke(box, Pal.line, 1)
+        make("UIPadding", {
+            PaddingTop = UDim.new(0, 4),
+            PaddingBottom = UDim.new(0, 4),
+            PaddingLeft = UDim.new(0, 4),
+            PaddingRight = UDim.new(0, 4),
+        }, box)
+        make("UIListLayout", {
+            Padding = UDim.new(0, 2),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, box)
+
+        local value = tostring(opts.default or list[1] or "")
+        local open = false
+
+        local function set(v, silent)
+            value = tostring(v)
+            current.Text = value
+            if opts.flag then library.flags[opts.flag] = value end
+            if not silent and opts.callback then
+                local ok, err = pcall(opts.callback, value)
+                if not ok then
+                    log_error("dropdown:" .. tostring(opts.flag or opts.text), err)
+                    warn("[multiverse] dropdown: " .. tostring(err))
+                end
+            end
+        end
+
+        local function expand(force)
+            open = (force ~= nil) and force or not open
+            local target = open and list_h or 0
+            tween(box, { Size = UDim2.new(1, 0, 0, target) }, 0.15)
+            tween(wrap, { Size = UDim2.new(1, 0, 0, row_h + target + 2) }, 0.15)
+            tween(arrow, { Rotation = open and 180 or 0 }, 0.15)
+            header_stroke.Color = open and Accent or Pal.line
+        end
+
+        header.MouseButton1Click:Connect(function() expand() end)
+        on_accent(function() header_stroke.Color = open and Accent or Pal.line end)
+
+        for i, option in ipairs(list) do
+            local ob = make("TextButton", {
+                Size = UDim2.new(1, 0, 0, 26),
+                BackgroundTransparency = 1,
+                BackgroundColor3 = Pal.panel2,
+                Text = "",
+                AutoButtonColor = false,
+                LayoutOrder = i,
+            }, box)
+            round(ob, 5)
+            local ol = make("TextLabel", {
+                Size = UDim2.new(1, -16, 1, 0),
+                Position = UDim2.new(0, 8, 0, 0),
+                BackgroundTransparency = 1,
+                Text = tostring(option),
+                Font = Enum.Font.Gotham,
+                TextSize = 11,
+                TextColor3 = Pal.dim,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+            }, ob)
+            ob.MouseEnter:Connect(function()
+                ob.BackgroundTransparency = 0
+                ol.TextColor3 = Pal.text
+            end)
+            ob.MouseLeave:Connect(function()
+                ob.BackgroundTransparency = 1
+                ol.TextColor3 = Pal.dim
+            end)
+            ob.MouseButton1Click:Connect(function()
+                set(tostring(option))
+                expand(false)
+            end)
+        end
+
+        if opts.flag then
+            library.flags[opts.flag] = value
+            library.setters[opts.flag] = set
+        end
+
+        return { frame = wrap, get = function() return value end, set = function(v) set(v) end }
+    end
+
+    local function textbox(parent, opts)
+        opts = opts or {}
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, row_h),
+            BackgroundTransparency = 1,
+        }, parent)
+        make("TextLabel", {
+            Size = UDim2.new(1, -124, 1, 0),
+            BackgroundTransparency = 1,
+            Text = opts.text or "Text",
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = Pal.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, row)
+
+        local box = make("TextBox", {
+            Size = UDim2.new(0, 114, 0, 24),
+            Position = UDim2.new(1, -114, 0.5, -12),
+            BackgroundColor3 = Pal.black,
+            BorderSizePixel = 0,
+            Text = tostring(opts.default or ""),
+            PlaceholderText = opts.placeholder or "",
+            PlaceholderColor3 = Pal.dim,
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = Pal.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ClearTextOnFocus = false,
+        }, row)
+        round(box, 6)
+        local box_stroke = stroke(box, Pal.line, 1)
+
+        local value = tostring(opts.default or "")
+        local function set(v, silent)
+            value = tostring(v or "")
+            box.Text = value
+            if opts.flag then library.flags[opts.flag] = value end
+            if not silent and opts.callback then
+                local ok, err = pcall(opts.callback, value)
+                if not ok then
+                    log_error("textbox:" .. tostring(opts.flag or opts.text), err)
+                    warn("[multiverse] textbox: " .. tostring(err))
+                end
+            end
+        end
+
+        box.Focused:Connect(function() box_stroke.Color = Accent end)
+        box.FocusLost:Connect(function()
+            box_stroke.Color = Pal.line
+            set(box.Text)
+        end)
+
+        if opts.flag then
+            library.flags[opts.flag] = value
+            library.setters[opts.flag] = set
+        end
+
+        return { frame = row, get = function() return value end, set = function(v) set(v) end }
+    end
+
+    local function keybind(parent, opts)
+        opts = opts or {}
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, row_h),
+            BackgroundTransparency = 1,
+        }, parent)
+        make("TextLabel", {
+            Size = UDim2.new(1, -104, 1, 0),
+            BackgroundTransparency = 1,
+            Text = opts.text or "Keybind",
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = Pal.text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, row)
+
+        local btn = make("TextButton", {
+            Size = UDim2.new(0, 94, 0, 24),
+            Position = UDim2.new(1, -94, 0.5, -12),
+            BackgroundColor3 = Pal.panel2,
+            Text = tostring(opts.default or "None"),
+            Font = Enum.Font.GothamMedium,
+            TextSize = 11,
+            TextColor3 = Pal.text,
+            AutoButtonColor = false,
+            BorderSizePixel = 0,
+        }, row)
+        round(btn, 6)
+        local btn_stroke = stroke(btn, Pal.line, 1)
+
+        local value = tostring(opts.default or "None")
+        local awaiting = false
+
+        local function set(v, silent)
+            value = tostring(v or "None")
+            btn.Text = value
+            if opts.flag then library.flags[opts.flag] = value end
+            if not silent and opts.callback then
+                local ok, err = pcall(opts.callback, value)
+                if not ok then
+                    log_error("keybind:" .. tostring(opts.flag or opts.text), err)
+                    warn("[multiverse] keybind: " .. tostring(err))
+                end
+            end
+        end
+
+        btn.MouseButton1Click:Connect(function()
+            awaiting = true
+            library.awaiting_bind = true
+            btn.Text = "press key"
+            btn_stroke.Color = Accent
+        end)
+
+        UIS.InputBegan:Connect(function(input)
+            if not awaiting then return end
+            if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+            if input.KeyCode == Enum.KeyCode.Unknown then return end
+            awaiting = false
+            library.awaiting_bind = false
+            btn_stroke.Color = Pal.line
+            set(input.KeyCode.Name)
+        end)
+
+        if opts.flag then
+            library.flags[opts.flag] = value
+            library.setters[opts.flag] = set
+        end
+
+        return { frame = row, get = function() return value end, set = function(v) set(v) end }
+    end
+
+    local function button(parent, opts)
+        opts = opts or {}
+        local btn = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, row_h),
+            BackgroundColor3 = Pal.panel2,
+            Text = "",
+            AutoButtonColor = false,
+            BorderSizePixel = 0,
+        }, parent)
+        round(btn, 7)
+        local btn_stroke = stroke(btn, Pal.line, 1)
+        local label = make("TextLabel", {
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            Text = opts.text or "Button",
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextColor3 = Pal.text,
+        }, btn)
+
+        btn.MouseEnter:Connect(function()
+            btn_stroke.Color = Accent
+            btn.BackgroundColor3 = Accent:Lerp(Pal.panel2, 0.74)
+            label.TextColor3 = Color3.new(1, 1, 1)
+        end)
+        btn.MouseLeave:Connect(function()
+            btn_stroke.Color = Pal.line
+            btn.BackgroundColor3 = Pal.panel2
+            label.TextColor3 = Pal.text
+        end)
+        btn.MouseButton1Click:Connect(function()
+            if opts.callback then
+                local ok, err = pcall(opts.callback)
+                if not ok then
+                    log_error("button:" .. tostring(opts.text), err)
+                    warn("[multiverse] button: " .. tostring(err))
+                end
+            end
+        end)
+        return btn
+    end
+
+    local function label(parent, opts)
+        opts = opts or {}
+        local row = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1,
+        }, parent)
+        local text = make("TextLabel", {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1,
+            Text = tostring(opts.text or ""),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = Pal.dim,
+            TextWrapped = true,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Top,
+        }, row)
+        local function set(v)
+            text.Text = tostring(v)
+        end
+        return { frame = row, set = set }
+    end
+
+    local tabs, active = {}, nil
+
+    local function select_tab(name)
+        active = name
+        for _, tab in ipairs(tabs) do
+            local on = tab.name == name
+            tab.indicator.Visible = on
+            tab.label.TextColor3 = on and Pal.text or Pal.dim
+            tab.btn.BackgroundTransparency = on and 0 or 1
+            tab.btn.BackgroundColor3 = on and Pal.panel2 or Pal.black
+            tab.page.Visible = on
+        end
+    end
+
+    local function tab(name)
+        local btn = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, is_touch and 38 or 33),
+            BackgroundColor3 = Pal.black,
+            BackgroundTransparency = 1,
+            Text = "",
+            AutoButtonColor = false,
+            ClipsDescendants = true,
+        }, sidebar)
+        round(btn, 7)
+
+        local indicator = make("Frame", {
+            Size = UDim2.new(0, 3, 0, 15),
+            Position = UDim2.new(0, 0, 0.5, -7.5),
+            BackgroundColor3 = Accent,
+            BorderSizePixel = 0,
+            Visible = false,
+        }, btn)
+        round(indicator, 2)
+        accent(indicator, "BackgroundColor3")
+
+        local label_text = make("TextLabel", {
+            Size = UDim2.new(1, -24, 1, 0),
+            Position = UDim2.new(0, 15, 0, 0),
+            BackgroundTransparency = 1,
+            Text = name,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = Pal.dim,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, btn)
+
+        local page = make("ScrollingFrame", {
+            Size = UDim2.fromScale(1, 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ScrollBarThickness = 3,
+            ScrollBarImageColor3 = Pal.line,
+            CanvasSize = UDim2.new(0, 0, 0, 0),
+            AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            ScrollingDirection = Enum.ScrollingDirection.Y,
+            Visible = false,
+        }, content)
+        make("UIListLayout", {
+            Padding = UDim.new(0, 8),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, page)
+        make("UIPadding", {
+            PaddingBottom = UDim.new(0, 10),
+            PaddingRight = UDim.new(0, 4),
+        }, page)
+
+        tabs[#tabs + 1] = {
+            name = name, btn = btn, label = label_text,
+            indicator = indicator, page = page,
+        }
+
+        btn.MouseButton1Click:Connect(function() select_tab(name) end)
+        btn.MouseEnter:Connect(function()
+            if active ~= name then
+                btn.BackgroundTransparency = 0
+                btn.BackgroundColor3 = Pal.panel
+                label_text.TextColor3 = Pal.text
+            end
+        end)
+        btn.MouseLeave:Connect(function()
+            if active ~= name then
+                btn.BackgroundTransparency = 1
+                btn.BackgroundColor3 = Pal.black
+                label_text.TextColor3 = Pal.dim
+            end
+        end)
+
+        if #tabs == 1 then select_tab(name) end
+        return page
+    end
+
+    local function sanitize(name)
+        local out = tostring(name or "multiverse"):gsub("[^%w_%-]", "")
+        if out == "" then out = "multiverse" end
+        return out
+    end
+
+    local function save_config(name)
+        local path = sanitize(name) .. ".json"
+        local payload = HttpService:JSONEncode(library.flags)
+        local wrote = false
+        if type(writefile) == "function" then
+            wrote = pcall(writefile, path, payload)
+        end
+        if not wrote then
+            library.memory_config = payload
+        end
+        notify("config", (wrote and "Saved → " or "Cached in memory → ") .. path, 3)
+    end
+
+    local function load_config(name)
+        local path = sanitize(name) .. ".json"
+        local payload = nil
+        if type(readfile) == "function" then
+            local ok, data = pcall(readfile, path)
+            if ok and data then payload = data end
+        end
+        if not payload then payload = library.memory_config end
+        if not payload then
+            notify("config", "No config at " .. path, 3)
+            return
+        end
+        local ok, data = pcall(function() return HttpService:JSONDecode(payload) end)
+        if not ok or type(data) ~= "table" then
+            notify("config", "Config is corrupt.", 3)
+            return
+        end
+        for flag, v in pairs(data) do
+            local setter = library.setters[flag]
+            if setter then
+                pcall(setter, v, true)
+            else
+                library.flags[flag] = v
+            end
+        end
+        notify("config", "Loaded → " .. path, 3)
+    end
+
+    local dashboard = {
+        gui = gui,
+        main = main,
+        flags = library.flags,
+        notify = notify,
+        tab = tab,
+        section = section,
+        toggle = toggle,
+        slider = slider,
+        dropdown = dropdown,
+        textbox = textbox,
+        keybind = keybind,
+        button = button,
+        label = label,
+        save_config = save_config,
+        load_config = load_config,
+        set_accent = set_accent,
+        set_minimized = set_minimized,
+        set_hidden = set_hidden,
+        set_autofit = set_autofit,
+        set_size = set_size,
+        apply_size = set_size,
+        reset_position = reset_position,
+        refit = apply_scale,
+        palettes = palettes,
+        accent_names = accent_names,
+        is_touch = is_touch,
+        is_binding = function() return library.awaiting_bind end,
+        set_flag = function(flag, value, silent)
+            local setter = library.setters[flag]
+            if setter then
+                setter(value, silent)
+            else
+                library.flags[flag] = value
+            end
+        end,
+    }
+
+    reflow()
+    apply_scale()
+    reset_position()
+    refresh_footer()
+
+    pcall(function()
+        if workspace.CurrentCamera then
+            workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(apply_scale)
+        end
+    end)
+    pcall(function()
+        workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+            local cam = workspace.CurrentCamera
+            if cam then
+                cam:GetPropertyChangedSignal("ViewportSize"):Connect(apply_scale)
+            end
+        end)
+    end)
+    pcall(function()
+        local function sync_notify_scale()
+            if notify_scale then
+                notify_scale.Scale = math.clamp(viewport().X / 900, 0.72, 1)
+            end
+        end
+        if workspace.CurrentCamera then
+            workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(sync_notify_scale)
+        end
+        workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+            local cam = workspace.CurrentCamera
+            if cam then
+                cam:GetPropertyChangedSignal("ViewportSize"):Connect(sync_notify_scale)
+            end
+        end)
+    end)
+
+    return dashboard
+end
+
+-- ================================================================
+-- boot
+-- ================================================================
+local ok_boot, dashboard = pcall(create_window)
+if not ok_boot or not dashboard then
+    log_error("boot", dashboard)
+    warn("[multiverse] BOOT FAILED: " .. tostring(dashboard))
+    pcall(function() warn(debug.traceback()) end)
+    return
+end
+
+local flags = dashboard.flags
+flags.menukey = "RightShift"
+
+-- ================================================================
+-- GUI persistence watchdog — survives wall/portal/dimension wipes
+-- ================================================================
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        local g = dashboard.gui
+        if not g then break end
+        if g.Parent == nil then
+            local container = resolve_parent()
+            pcall(function()
+                g.Parent = container
+                g.DisplayOrder = 99999
+                g.Enabled = true
+            end)
+        elseif g.Enabled ~= true then
+            pcall(function() g.Enabled = true end)
+        end
+    end
+end)
+
+local function guarded(label_name, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+        log_error("build:" .. label_name, err)
+        warn("[multiverse] " .. label_name .. " failed: " .. tostring(err))
+        pcall(function() dashboard.notify("error", label_name .. " failed to build", 4) end)
+    end
+    return ok
+end
+
+local our_gui = dashboard.gui
+
+local function is_descendant_of(inst, ancestor)
+    local n = inst
+    while n do
+        if n == ancestor then return true end
+        n = n.Parent
+    end
+    return false
+end
+
+local function in_dashboard(inst)
+    return is_descendant_of(inst, our_gui)
+end
+
+local function trim_text(text)
+    return (tostring(text or ""):match("^%s*(.-)%s*$")) or ""
+end
+
+local function console_report_text()
+    local lines = {}
+    lines[#lines + 1] = "MULTIVERSE v7.2 ERROR LOG"
+    lines[#lines + 1] = "game: " .. tostring(game.PlaceId) .. " · " .. timestr()
+    lines[#lines + 1] = ""
+    for _, e in ipairs(console_state.entries) do
+        lines[#lines + 1] = console_entry_line(e)
+    end
+    lines[#lines + 1] = ""
+    local ok, json = pcall(function() return HttpService:JSONEncode(flags) end)
+    if ok then
+        lines[#lines + 1] = "flags: " .. tostring(json)
+    end
+    return table.concat(lines, "\n")
+end
+
+-- ================================================================
+-- UNIVERSAL WORLD SCANNER — every Roblox game
+-- anti-lag: budgeted traversal on Heartbeat (N items/frame)
+-- ================================================================
+local scan_holders = { status = nil }
+
+local scanner = {
+    pass = nil,
+    results = nil,
+    manual = false,
+    next_at = 0,
+    last_ui = 0,
+}
+
+local scan_keywords = {
+    "mob", "enemy", "animal", "npc", "monster", "boss", "pet",
+    "spawn", "lobby", "hub", "shop", "store", "stall", "market", "sell", "buy",
+    "portal", "teleport", "dimension", "realm", "island", "map", "zone", "area",
+    "door", "gate", "cave", "dungeon", "room", "basement", "arena", "stage",
+    "cage", "pen", "ranch", "farm", "garden", "mine",
+    "chest", "crate", "box", "coin", "cash", "pickup", "item", "weapon", "gun",
+    "quest", "board", "sign", "button", "switch", "lever", "pad", "plate",
+    "gamepass", "inventory", "upgrade", "rebirth", "prestige",
+    "vehicle", "car", "boat", "plane",
+    "hitbox", "damage", "attack", "bullet", "projectile",
+}
+
+-- word-start boundary match: "pen" must not fire inside "open"
+local function scan_kw(text, kw, first)
+    local init = first or 1
+    while true do
+        local s = text:find(kw, init, true)
+        if not s then return false end
+        local prev = (s > 1) and text:sub(s - 1, s - 1) or ""
+        if prev == "" or not prev:match("%w") then
+            return true
+        end
+        init = s + 1
+    end
+end
+
+local function scanner_button_text(btn)
+    local parts = {}
+    if btn:IsA("TextButton") and btn.Text and btn.Text ~= "" then
+        parts[#parts + 1] = btn.Text
+    end
+    for _, c in ipairs(btn:GetChildren()) do
+        if c:IsA("TextLabel") and c.Text and c.Text ~= "" then
+            parts[#parts + 1] = c.Text
+        end
+    end
+    return trim_text(table.concat(parts, " "))
+end
+
+local function scanner_pos_of(inst)
+    if inst:IsA("BasePart") then return inst.Position end
+    if inst:IsA("Attachment") then return inst.WorldPosition end
+    if inst:IsA("Model") then
+        local pp = inst.PrimaryPart
+        if pp then return pp.Position end
+        local d = inst:FindFirstChildWhichIsA("BasePart")
+        if d then return d.Position end
+        return nil
+    end
+    if inst:IsA("BillboardGui") then
+        local ad = inst.Adornee
+        if ad then
+            if ad:IsA("BasePart") then return ad.Position end
+            if ad:IsA("Model") then
+                local pp = ad.PrimaryPart
+                if pp then return pp.Position end
+                local d = ad:FindFirstChildWhichIsA("BasePart")
+                if d then return d.Position end
+            end
+        end
+    end
+    return nil
+end
+
+local function scanner_roots()
+    local roots = {}
+    roots[#roots + 1] = { label = "Workspace", inst = workspace }
+    for _, sname in ipairs({ "ReplicatedStorage", "ReplicatedFirst", "Lighting", "StarterGui", "StarterPack" }) do
+        pcall(function()
+            local svc = game:GetService(sname)
+            if svc then roots[#roots + 1] = { label = sname, inst = svc } end
+        end)
+    end
+    roots[#roots + 1] = { label = "LocalPlayer", inst = LocalPlayer }
+    return roots
+end
+
+local function scanner_record_kw(pass, kw, sample_path)
+    local bucket = pass.keywords[kw]
+    if not bucket then
+        bucket = { count = 0, samples = {} }
+        pass.keywords[kw] = bucket
+    end
+    bucket.count += 1
+    if #bucket.samples < 6 then
+        bucket.samples[#bucket.samples + 1] = sample_path
+    end
+end
+
+local function scanner_process(item, pass)
+    local inst = item.inst
+    if typeof(inst) ~= "Instance" then return end
+    if in_dashboard(inst) then return end  -- never scan our own GUI (also stops child enqueue)
+    local depth = item.depth or 0
+    local root_label = item.root or "?"
+
+    pass.totals.instances += 1
+
+    local class = inst.ClassName
+    pass.class_counts[class] = (pass.class_counts[class] or 0) + 1
+
+    local name = inst.Name
+    local low = name:lower()
+    local hrp_pos = pass.hrp_pos
+
+    local p = nil
+    pcall(function() p = scanner_pos_of(inst) end)
+    local d
+    if p and hrp_pos then d = (p - hrp_pos).Magnitude end
+
+    local in_range = true
+    if not flags.scanwhole and type(d) == "number" then
+        in_range = d <= (tonumber(flags.scanrange) or 800)
+    end
+
+    if inst:IsA("BasePart") then
+        pass.totals.parts += 1
+    elseif inst:IsA("Model") then
+        pass.totals.models += 1
+    elseif inst:IsA("GuiObject") then
+        pass.totals.gui_objects += 1
+    end
+
+    -- keyword buckets (name-based, boundary matched)
+    if in_range and low ~= "" then
+        for i = 1, #scan_keywords do
+            local kw = scan_keywords[i]
+            local first = low:find(kw, 1, true)
+            if first and scan_kw(low, kw, first) then
+                local okp, full = pcall(function() return inst:GetFullName() end)
+                scanner_record_kw(pass, kw, okp and tostring(full) or name)
+            end
+        end
+    end
+
+    -- special classes
+    if inst:IsA("ProximityPrompt") then
+        pass.totals.prompts += 1
+        if in_range and #pass.prompts < 400 then
+            local parent = inst.Parent
+            local ppos = nil
+            if parent then pcall(function() ppos = scanner_pos_of(parent) end) end
+            local pd = (ppos and hrp_pos) and (ppos - hrp_pos).Magnitude or (d or 0)
+            pass.prompts[#pass.prompts + 1] = {
+                dist = pd,
+                path = parent and tostring(parent:GetFullName()) or "?",
+                action = tostring(inst.ActionText or ""),
+                object = tostring(inst.ObjectText or ""),
+            }
+        end
+    elseif inst:IsA("ClickDetector") then
+        pass.totals.clicks += 1
+        if in_range and #pass.clicks < 250 then
+            local ppos = nil
+            if inst.Parent then
+                pcall(function() ppos = scanner_pos_of(inst.Parent) end)
+            end
+            local cd = (ppos and hrp_pos) and (ppos - hrp_pos).Magnitude or nil
+            pass.clicks[#pass.clicks + 1] = {
+                dist = cd or d or 0,
+                path = tostring(inst.Parent and inst.Parent:GetFullName() or inst:GetFullName()),
+            }
+        end
+    elseif inst:IsA("SpawnLocation") then
+        pass.totals.spawns += 1
+        if in_range and #pass.spawns < 60 then
+            pass.spawns[#pass.spawns + 1] = {
+                dist = d or 0,
+                path = inst:GetFullName(),
+                pos = p,
+            }
+        end
+    elseif inst:IsA("BillboardGui") then
+        pass.totals.billboards += 1
+        if in_range and #pass.billboards < 250 then
+            local texts = {}
+            for _, c in ipairs(inst:GetChildren()) do
+                if c:IsA("TextLabel") and c.Text and c.Text ~= "" then
+                    local t = trim_text(c.Text)
+                    if t ~= "" and #t <= 80 then texts[#texts + 1] = t end
+                end
+            end
+            if #texts > 0 then
+                local adornee_path = "?"
+                if inst.Adornee then
+                    local okad, ap = pcall(function() return inst.Adornee:GetFullName() end)
+                    if okad then adornee_path = tostring(ap) end
+                end
+                pass.billboards[#pass.billboards + 1] = {
+                    dist = d or 0,
+                    path = adornee_path,
+                    text = table.concat(texts, " | "),
+                }
+            end
+        end
+    end
+
+    -- GUI controls / texts
+    if inst:IsA("GuiButton") then
+        pass.totals.buttons += 1
+        if in_range then
+            local t = scanner_button_text(inst)
+            if t ~= "" then
+                pass.gui_button_set = pass.gui_button_set or {}
+                if not pass.gui_button_set[t] and #pass.gui_buttons < 400 then
+                    pass.gui_button_set[t] = true
+                    pass.gui_buttons[#pass.gui_buttons + 1] = t
+                end
+            end
+        end
+    elseif inst:IsA("TextLabel") then
+        if in_range and #pass.gui_texts < 400 then
+            local t = trim_text(inst.Text)
+            if t ~= "" and #t <= 60 then
+                pass.gui_text_set = pass.gui_text_set or {}
+                if not pass.gui_text_set[t] then
+                    pass.gui_text_set[t] = true
+                    pass.gui_texts[#pass.gui_texts + 1] = t
+                end
+            end
+        end
+    end
+
+    -- ValueBase values
+    if inst:IsA("ValueBase") then
+        pass.totals.values += 1
+        if in_range and #pass.values < 200 then
+            local v = nil
+            pcall(function() v = inst.Value end)
+            pass.values[#pass.values + 1] = string.format("%s = %s  (%s)",
+                name, tostring(v), tostring(inst:GetFullName()))
+        end
+    end
+
+    -- attributes
+    if in_range then
+        local ok_a, attrs = pcall(function() return inst:GetAttributes() end)
+        if ok_a and attrs and next(attrs) ~= nil then
+            for k, v in pairs(attrs) do
+                pass.attributes[k] = (pass.attributes[k] or 0) + 1
+                if flags.scanaggr and #pass.attr_samples < 250 then
+                    local sv = tostring(v)
+                    if #sv <= 60 then
+                        pass.attr_samples[#pass.attr_samples + 1] =
+                            string.format("%s [%s] = %s", tostring(k), tostring(name), sv)
+                    end
+                end
+            end
+        end
+    end
+
+    -- top-level service snapshots
+    if depth == 1 then
+        local function push_snapshot(list, cap)
+            if #list < cap then
+                list[#list + 1] = name .. " [" .. class .. "]"
+            end
+        end
+        if root_label == "ReplicatedStorage" then
+            push_snapshot(pass.storages.replicated, 400)
+        elseif root_label == "ReplicatedFirst" then
+            push_snapshot(pass.storages.replicatedfirst, 200)
+        elseif root_label == "Lighting" then
+            push_snapshot(pass.storages.lighting, 200)
+        elseif root_label == "StarterGui" then
+            push_snapshot(pass.storages.startergui, 200)
+        elseif root_label == "StarterPack" then
+            push_snapshot(pass.storages.starterpack, 200)
+        end
+    end
+
+    -- enqueue children
+    local depth_cap = flags.scanaggr and 64 or 16
+    if depth < depth_cap then
+        local ok_kids, kids = pcall(function() return inst:GetChildren() end)
+        if ok_kids and kids then
+            local q = pass.queue
+            for i = 1, #kids do
+                q[#q + 1] = { inst = kids[i], depth = depth + 1, root = root_label }
+            end
+        end
+    end
+end
+
+local function scanner_pass_start()
+    local pass = {
+        started = os.clock(),
+        duration = 0,
+        done_items = 0,
+        qi = 1,
+        queue = {},
+        hrp_pos = nil,
+        totals = {
+            instances = 0, parts = 0, models = 0, prompts = 0, clicks = 0,
+            spawns = 0, billboards = 0, gui_objects = 0, buttons = 0, values = 0,
+        },
+        class_counts = {},
+        keywords = {},
+        prompts = {},
+        clicks = {},
+        spawns = {},
+        billboards = {},
+        gui_buttons = {},
+        gui_texts = {},
+        values = {},
+        attributes = {},
+        attr_samples = {},
+        storages = {
+            replicated = {}, replicatedfirst = {}, lighting = {},
+            startergui = {}, starterpack = {},
+        },
+    }
+    pcall(function()
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then pass.hrp_pos = hrp.Position end
+    end)
+    for _, r in ipairs(scanner_roots()) do
+        if r.inst then
+            pass.queue[#pass.queue + 1] = { inst = r.inst, depth = 0, root = r.label }
+        end
+    end
+    scanner.pass = pass
+end
+
+local function scanner_set_status(text)
+    local h = scan_holders.status
+    if h then pcall(function() h.set(text) end) end
+end
+
+local function scanner_finish(pass)
+    pass.duration = os.clock() - pass.started
+    scanner.results = pass
+    scanner.pass = nil
+    scanner.next_at = os.clock() + math.clamp(tonumber(flags.scaninterval) or 10, 2, 120)
+    scanner_set_status(string.format("done — %d inst · %d parts · %d models · %d gui · %.1fs",
+        pass.done_items, pass.totals.parts, pass.totals.models, pass.totals.gui_objects, pass.duration))
+    log_error("scanner", "pass done")  -- stable message → collapses to ×N, no console spam
+end
+
+local function scanner_tick(dt)
+    local want = flags.scanworld or scanner.manual
+    if not want and not scanner.pass then return end
+
+    if not scanner.pass then
+        if os.clock() < scanner.next_at then return end
+        scanner.manual = false
+        scanner_pass_start()
+    end
+
+    local pass = scanner.pass
+    if not pass then return end
+
+    -- lazy HRP refresh: survives death/respawn mid-session (nil at pass start)
+    if not pass.hrp_pos then
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then pass.hrp_pos = hrp.Position end
+    end
+
+    local budget = math.clamp(tonumber(flags.scanbudget) or 40, 1, 300)
+    local q = pass.queue
+    local processed = 0
+
+    while processed < budget and pass.qi <= #q do
+        local item = q[pass.qi]
+        pass.qi += 1
+        processed += 1
+        pcall(scanner_process, item, pass)
+    end
+    pass.done_items += processed
+
+    -- compact the processed front so long scans don't keep dead queue tables
+    if pass.qi > 4096 then
+        local tail = #q
+        if pass.qi <= tail then
+            local fresh = {}
+            local j = 0
+            for i = pass.qi, tail do
+                j += 1
+                fresh[j] = q[i]
+            end
+            pass.queue = fresh
+        else
+            pass.queue = {}
+        end
+        pass.qi = 1
+    end
+
+    local now = os.clock()
+    if now - scanner.last_ui >= 0.25 then
+        scanner.last_ui = now
+        scanner_set_status(string.format("scanning… %d done · %d queued", pass.done_items, #pass.queue))
+    end
+
+    if pass.qi > #pass.queue then
+        scanner_finish(pass)
+    end
+end
+
+local function scanner_report()
+    local r = scanner.results
+    if not r then
+        return "no scan data yet — toggle Scan World ON or press Scan Now"
+    end
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+
+    add("MULTIVERSE v7.2 WORLD SCAN — universal")
+    add(string.format("place %s · job %s · %s",
+        tostring(game.PlaceId), tostring(game.JobId), timestr()))
+    add(string.format("scanned %d instances in %.2fs · budget %s/frame · range %s",
+        r.done_items, r.duration or 0,
+        tostring(flags.scanbudget or 40),
+        flags.scanwhole and "whole place" or (tostring(flags.scanrange or 800) .. " studs")))
+    add("")
+    add("== TOTALS ==")
+    add(string.format("instances %d · parts %d · models %d · gui %d · buttons %d",
+        r.totals.instances, r.totals.parts, r.totals.models,
+        r.totals.gui_objects, r.totals.buttons))
+    add(string.format("prompts %d · clickdetectors %d · spawns %d · billboards %d · values %d",
+        r.totals.prompts, r.totals.clicks, r.totals.spawns,
+        r.totals.billboards, r.totals.values))
+
+    local classes = {}
+    for k, v in pairs(r.class_counts) do classes[#classes + 1] = { k = k, v = v } end
+    table.sort(classes, function(a, b) return a.v > b.v end)
+    add("")
+    add("== CLASS COUNTS (top 40) ==")
+    for i = 1, math.min(#classes, 40) do
+        add(string.format("%8d  %s", classes[i].v, classes[i].k))
+    end
+
+    local kws = {}
+    for k, v in pairs(r.keywords) do kws[#kws + 1] = { k = k, v = v } end
+    table.sort(kws, function(a, b) return a.v.count > b.v.count end)
+    add("")
+    add(string.format("== KEYWORD BUCKETS (%d) ==", #kws))
+    for i = 1, math.min(#kws, 60) do
+        local e = kws[i]
+        add(string.format("%-10s ×%d", e.k, e.v.count))
+        for j = 1, math.min(#e.v.samples, 4) do
+            add("    " .. e.v.samples[j])
+        end
+    end
+
+    add("")
+    add(string.format("== PROXIMITY PROMPTS (%d) ==", #r.prompts))
+    for i = 1, math.min(#r.prompts, 200) do
+        local e = r.prompts[i]
+        add(string.format("%6.1f  [%s | %s]  %s", e.dist, e.action, e.object, e.path))
+    end
+
+    add("")
+    add(string.format("== CLICK DETECTORS (%d) ==", #r.clicks))
+    for i = 1, math.min(#r.clicks, 160) do
+        local e = r.clicks[i]
+        add(string.format("%6.1f  %s", e.dist, e.path))
+    end
+
+    add("")
+    add(string.format("== SPAWN LOCATIONS (%d) ==", #r.spawns))
+    for i = 1, math.min(#r.spawns, 60) do
+        local e = r.spawns[i]
+        local pos = e.pos and string.format("(%.0f,%.0f,%.0f)", e.pos.X, e.pos.Y, e.pos.Z) or "?"
+        add(string.format("%6.1f  %s  %s", e.dist, pos, e.path))
+    end
+
+    add("")
+    add(string.format("== BILLBOARDS (%d) ==", #r.billboards))
+    for i = 1, math.min(#r.billboards, 200) do
+        local e = r.billboards[i]
+        add(string.format("%6.1f  %s  →  %s", e.dist, e.path, e.text))
+    end
+
+    add("")
+    add(string.format("== GUI BUTTON TEXTS (%d unique) ==", #r.gui_buttons))
+    for i = 1, math.min(#r.gui_buttons, 250) do
+        add("- " .. r.gui_buttons[i])
+    end
+
+    add("")
+    add(string.format("== GUI LABEL TEXTS (%d unique) ==", #r.gui_texts))
+    for i = 1, math.min(#r.gui_texts, 250) do
+        add("- " .. r.gui_texts[i])
+    end
+
+    add("")
+    add(string.format("== VALUES (%d) ==", #r.values))
+    for i = 1, math.min(#r.values, 200) do
+        add("- " .. r.values[i])
+    end
+
+    local attr = {}
+    for k, v in pairs(r.attributes) do attr[#attr + 1] = { k = k, v = v } end
+    table.sort(attr, function(a, b) return a.v > b.v end)
+    add("")
+    add(string.format("== ATTRIBUTE NAMES (%d) ==", #attr))
+    for i = 1, math.min(#attr, 80) do
+        add(string.format("%-28s ×%d", attr[i].k, attr[i].v))
+    end
+    if #r.attr_samples > 0 then
+        add("")
+        add("== ATTRIBUTE SAMPLES ==")
+        for i = 1, math.min(#r.attr_samples, 200) do
+            add("- " .. r.attr_samples[i])
+        end
+    end
+
+    local function add_storage(label, list)
+        add("")
+        add(string.format("== %s (%d top-level) ==", label, #list))
+        for i = 1, math.min(#list, 300) do
+            add("- " .. list[i])
+        end
+    end
+    add_storage("REPLICATEDSTORAGE", r.storages.replicated)
+    add_storage("REPLICATEDFIRST", r.storages.replicatedfirst)
+    add_storage("LIGHTING", r.storages.lighting)
+    add_storage("STARTERGUI", r.storages.startergui)
+    add_storage("STARTERPACK", r.storages.starterpack)
+
+    local text = table.concat(lines, "\n")
+    if #text > 220000 then
+        text = text:sub(1, 220000) .. "\n…(truncated at 220 KB)"
+    end
+    return text
+end
+
+-- ================================================================
+-- pages — Admin Console
+-- ================================================================
+local P_Admin = dashboard.tab("Admin Console")
+
+guarded("Admin Console page", function()
+    local s_err = dashboard.section(P_Admin, "Error Console")
+    local count_label = dashboard.label(s_err, { text = "errors: 0 unique · 0 total" })
+
+    local scroll = make("ScrollingFrame", {
+        Size = UDim2.new(1, 0, 0, 170),
+        BackgroundColor3 = Color3.fromRGB(8, 9, 13),
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = Color3.fromRGB(40, 46, 58),
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+    }, s_err)
+    round(scroll, 7)
+    stroke(scroll, Color3.fromRGB(40, 46, 58), 1)
+    make("UIPadding", {
+        PaddingTop = UDim.new(0, 8),
+        PaddingBottom = UDim.new(0, 8),
+        PaddingLeft = UDim.new(0, 8),
+        PaddingRight = UDim.new(0, 8),
+    }, scroll)
+
+    local log_label = make("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        Text = "(no errors)",
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(200, 210, 225),
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+    }, scroll)
+
+    console_state.refresh = function()
+        local entries = console_state.entries
+        local unique = #entries
+        local total = 0
+        for i = 1, unique do
+            total += (entries[i].n or 1)
+        end
+        count_label.set(string.format("errors: %d unique · %d total", unique, total))
+
+        if unique == 0 then
+            if log_label.Text ~= "(no errors)" then
+                log_label.Text = "(no errors)"
+            end
+            return
+        end
+
+        local lines = {}
+        local start = math.max(1, unique - 149)
+        for i = start, unique do
+            lines[#lines + 1] = console_entry_line(entries[i])
+        end
+        local joined = table.concat(lines, "\n")
+        if log_label.Text ~= joined then
+            log_label.Text = joined
+            task.defer(function()
+                pcall(function()
+                    scroll.CanvasPosition = Vector2.new(
+                        0,
+                        math.max(0, scroll.AbsoluteCanvasSize.Y - scroll.AbsoluteSize.Y)
+                    )
+                end)
+            end)
+        end
+    end
+    pcall(console_state.refresh)
+    console_state.dirty = false
+
+    dashboard.button(s_err, {
+        text = "Copy All Errors",
+        callback = function()
+            local text = console_report_text()
+            local copied = pcall(function() setclipboard(text) end)
+            dashboard.notify("console",
+                copied and ("copied " .. tostring(#console_state.entries) .. " unique entries")
+                or "clipboard unavailable", 3)
+        end,
+    })
+    dashboard.button(s_err, {
+        text = "Copy Diagnostics",
+        callback = function()
+            local out = {}
+            out[#out + 1] = "MULTIVERSE v7.2 DIAGNOSTICS"
+            out[#out + 1] = string.format("place: %s · job: %s · %s",
+                tostring(game.PlaceId), tostring(game.JobId), timestr())
+            local char = LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                out[#out + 1] = string.format("player: %.1f, %.1f, %.1f",
+                    hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+            end
+            local ok, json = pcall(function() return HttpService:JSONEncode(flags) end)
+            if ok then
+                out[#out + 1] = ""
+                out[#out + 1] = "flags: " .. tostring(json)
+            end
+            local text = table.concat(out, "\n")
+            local copied = pcall(function() setclipboard(text) end)
+            dashboard.notify("console",
+                copied and "diagnostics copied" or "clipboard unavailable", 3)
+        end,
+    })
+    dashboard.button(s_err, {
+        text = "Clear Console",
+        callback = function()
+            console_state.entries = {}
+            pcall(console_state.refresh)
+        end,
+    })
+    dashboard.toggle(s_err, {
+        text = "Capture game errors",
+        default = true,
+        flag = "capturegame",
+        callback = function(on)
+            capture_game_errors = on and true or false
+        end,
+    })
+
+    -- ------------------------------------------------------------
+    -- World Scanner — Universal
+    -- ------------------------------------------------------------
+    local s_scan = dashboard.section(P_Admin, "World Scanner — Universal")
+
+    local scan_label = dashboard.label(s_scan, { text = "scanner: idle" })
+    scan_holders.status = scan_label
+
+    dashboard.toggle(s_scan, {
+        text = "Scan World — universal (all games)",
+        default = false,
+        flag = "scanworld",
+        callback = function(on)
+            if on then
+                scanner.next_at = 0
+                scanner.pass = nil
+                scan_holders.status.set("starting…")
+            else
+                scanner.pass = nil
+                scanner.manual = false
+                scan_holders.status.set("off")
+            end
+        end,
+    })
+
+    dashboard.toggle(s_scan, {
+        text = "Aggressive — 100% deep scan (slower)",
+        default = false,
+        flag = "scanaggr",
+    })
+
+    dashboard.toggle(s_scan, {
+        text = "Whole Place (ignore range)",
+        default = false,
+        flag = "scanwhole",
+    })
+
+    dashboard.slider(s_scan, {
+        text = "Range (studs)",
+        min = 100, max = 5000, step = 100, default = 800,
+        flag = "scanrange",
+    })
+
+    dashboard.slider(s_scan, {
+        text = "Tick Budget (items/frame · anti-lag)",
+        min = 5, max = 200, step = 5, default = 40,
+        flag = "scanbudget",
+    })
+
+    dashboard.slider(s_scan, {
+        text = "Rescan Interval (s)",
+        min = 2, max = 60, step = 2, default = 10,
+        flag = "scaninterval",
+    })
+
+    dashboard.button(s_scan, {
+        text = "Scan Now (single pass)",
+        callback = function()
+            scanner.manual = true
+            scanner.pass = nil
+            scanner.next_at = 0
+            dashboard.notify("scanner", "single pass queued", 3)
+        end,
+    })
+
+    dashboard.button(s_scan, {
+        text = "Copy All Data",
+        callback = function()
+            local text = scanner_report()
+            local copied = pcall(function() setclipboard(text) end)
+            local has = scanner.results ~= nil
+            dashboard.notify("scanner",
+                copied and (has and ("copied " .. tostring(#text) .. " chars")
+                    or "no scan data yet") or "clipboard unavailable", 4)
+        end,
+    })
+
+    dashboard.button(s_scan, {
+        text = "Clear Data",
+        callback = function()
+            scanner.results = nil
+            scanner.pass = nil
+            scanner.manual = false
+            scan_holders.status.set("(cleared)")
+            dashboard.notify("scanner", "scan data cleared", 3)
+        end,
+    })
+
+    dashboard.label(s_scan, {
+        text = "Traverses Workspace, ReplicatedStorage, ReplicatedFirst, Lighting, StarterGui, StarterPack, LocalPlayer — every class, keyword bucket, prompt, click detector, spawn, billboard, GUI button/label text, value, attribute. Budgeted per frame (anti-lag). Aggressive = depth 64 + attribute samples.",
+    })
+end)
+
+-- ================================================================
+-- WORLD SPY — remote capture, actor recon, script dump
+-- executor-only paths degrade gracefully on plain LocalScript
+-- ================================================================
+local spy = {
+    enabled       = false,
+    incoming      = false,
+    in_hook       = false,
+    installed     = false,
+    remotes       = {},
+    calls         = {},
+    calls_max     = 400,
+    inbound_log   = {},
+    inbound_max   = 200,
+    signals       = {},
+    total_calls   = 0,
+    total_inbound = 0,
+    dirty         = false,
+    refresh_label = nil,
+}
+
+local function spy_trunc(s, n)
+    s = tostring(s or "")
+    if #s > n then return s:sub(1, n) .. "…" end
+    return s
+end
+
+local function spy_preview_one(v)
+    local tv = typeof(v)
+    if tv == "Instance" then
+        local ok, path = pcall(function() return v:GetFullName() end)
+        if ok and path then return spy_trunc(path, 64) end
+        return "Instance"
+    elseif tv == "string" then
+        return '"' .. spy_trunc(v, 36) .. '"'
+    elseif tv == "table" then
+        local kcount = 0
+        for _ in pairs(v) do kcount += 1 end
+        return "table{" .. kcount .. "}"
+    end
+    return spy_trunc(tostring(v), 44)
+end
+
+local function spy_args_preview(args)
+    local n = args.n or #args
+    local out = {}
+    local cap = math.min(n, 8)
+    for i = 1, cap do
+        out[#out + 1] = spy_preview_one(args[i])
+    end
+    if n > cap then out[#out + 1] = "…" end
+    return spy_trunc(table.concat(out, ", "), 300)
+end
+
+local function spy_signature(args)
+    local n = args.n or #args
+    local parts = {}
+    local cap = math.min(n, 12)
+    for i = 1, cap do
+        parts[#parts + 1] = typeof(args[i])
+    end
+    if n > cap then parts[#parts + 1] = "…" end
+    return spy_trunc(table.concat(parts, ","), 140)
+end
+
+local function spy_record_call(remote, method, args)
+    spy.in_hook = true
+    pcall(function()
+        local okp, path = pcall(function() return remote:GetFullName() end)
+        path = okp and path or tostring(remote)
+        local e = spy.remotes[path]
+        if not e then
+            local cls = "?"
+            pcall(function() cls = remote.ClassName end)
+            e = { path = path, class = cls, calls = 0, sigs = {} }
+            spy.remotes[path] = e
+        end
+        e.calls = (e.calls or 0) + 1
+        e.last_method = method
+        e.last_t = timestr()
+        local sig = spy_signature(args)
+        e.sigs[sig] = (e.sigs[sig] or 0) + 1
+        e.last = spy_args_preview(args)
+        spy.total_calls += 1
+        spy.calls[#spy.calls + 1] = {
+            t = e.last_t, path = path, method = method,
+            sig = sig, preview = e.last,
+        }
+        if #spy.calls > spy.calls_max then
+            table.remove(spy.calls, 1)
+        end
+        spy.dirty = true
+    end)
+    spy.in_hook = false
+end
+
+local function spy_record_result(remote, res)
+    spy.in_hook = true
+    pcall(function()
+        local okp, path = pcall(function() return remote:GetFullName() end)
+        if not okp then return end
+        local e = spy.remotes[path]
+        if not e then return end
+        local n = res.n or #res
+        if n >= 1 then
+            local parts = {}
+            for i = 1, math.min(n, 4) do
+                parts[#parts + 1] = spy_preview_one(res[i])
+            end
+            e.last_ret = spy_trunc(table.concat(parts, ", "), 200)
+        end
+    end)
+    spy.in_hook = false
+end
+
+local function spy_record_inbound(remote, key, args)
+    spy.in_hook = true
+    pcall(function()
+        local okp, path = pcall(function() return remote:GetFullName() end)
+        path = okp and path or tostring(remote)
+        local e = spy.remotes[path]
+        if not e then
+            local cls = "?"
+            pcall(function() cls = remote.ClassName end)
+            e = { path = path, class = cls, calls = 0, sigs = {} }
+            spy.remotes[path] = e
+        end
+        e.in_calls = (e.in_calls or 0) + 1
+        local sig = spy_signature(args)
+        e.in_sig = sig
+        e.last_in = spy_args_preview(args)
+        e.last_in_key = key
+        spy.total_inbound += 1
+        spy.inbound_log[#spy.inbound_log + 1] = {
+            t = timestr(), path = path, key = key,
+            sig = sig, preview = e.last_in,
+        }
+        if #spy.inbound_log > spy.inbound_max then
+            table.remove(spy.inbound_log, 1)
+        end
+        spy.dirty = true
+    end)
+    spy.in_hook = false
+end
+
+local function spy_wrap_signal(remote, key, signal)
+    if typeof(signal) ~= "RBXScriptSignal" then return nil end
+    local okp, rpath = pcall(function() return remote:GetFullName() end)
+    if not okp then return nil end
+    local cache_key = rpath .. "|" .. key
+    local existing = spy.signals[cache_key]
+    if existing then return existing end
+
+    local function record(...)
+        if not spy.incoming then return end
+        spy_record_inbound(remote, key, table.pack(...))
+    end
+
+    local wrapper = {}
+    setmetatable(wrapper, {
+        __index = function(_, k)
+            if k == "Connect" then
+                return function(_, fn)
+                    return signal:Connect(function(...)
+                        record(...)
+                        return fn(...)
+                    end)
+                end
+            elseif k == "Once" then
+                return function(_, fn)
+                    return signal:Once(function(...)
+                        record(...)
+                        return fn(...)
+                    end)
+                end
+            elseif k == "Wait" then
+                return function(_)
+                    local res = table.pack(signal:Wait())
+                    record(table.unpack(res, 1, res.n))
+                    return table.unpack(res, 1, res.n)
+                end
+            end
+            return signal[k]
+        end,
+        __tostring = function()
+            return "SignalProxy<" .. cache_key .. ">"
+        end,
+    })
+    spy.signals[cache_key] = wrapper
+    return wrapper
+end
+
+local function spy_closure(fn)
+    if type(newcclosure) == "function" then
+        local ok, wrapped = pcall(newcclosure, fn)
+        if ok and type(wrapped) == "function" then
+            return wrapped
+        end
+    end
+    return fn
+end
+
+local function spy_install()
+    if spy.installed then return true end
+    if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+        return false
+    end
+    local ok = pcall(function()
+        local old_namecall
+        old_namecall = hookmetamethod(game, "__namecall", spy_closure(function(self, ...)
+            local method = getnamecallmethod()
+            if method ~= "FireServer" and method ~= "InvokeServer" then
+                return old_namecall(self, ...)
+            end
+            local do_log = false
+            if spy.enabled and not spy.in_hook and typeof(self) == "Instance" then
+                local okc, is_remote = pcall(function()
+                    return self:IsA("RemoteEvent") or self:IsA("RemoteFunction")
+                end)
+                do_log = okc and is_remote and true or false
+                if do_log then
+                    pcall(spy_record_call, self, method, table.pack(...))
+                end
+            end
+            if method == "InvokeServer" then
+                local res = table.pack(old_namecall(self, ...))
+                if do_log then
+                    pcall(spy_record_result, self, res)
+                end
+                return table.unpack(res, 1, res.n)
+            end
+            return old_namecall(self, ...)
+        end))
+
+        local old_index
+        old_index = hookmetamethod(game, "__index", spy_closure(function(self, key)
+            local val = old_index(self, key)
+            if spy.incoming and not spy.in_hook
+                and (key == "OnClientEvent" or key == "OnClientInvoke") then
+                if typeof(self) == "Instance" then
+                    local okw, wrapped = pcall(spy_wrap_signal, self, key, val)
+                    if okw and wrapped then
+                        return wrapped
+                    end
+                end
+            end
+            return val
+        end))
+    end)
+    if not ok then return false end
+    spy.installed = true
+    return true
+end
+
+local function spy_scan_remotes()
+    local found, scanned = 0, 0
+    local roots = { workspace }
+    pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        if rs then roots[#roots + 1] = rs end
+    end)
+    pcall(function()
+        local rf = game:GetService("ReplicatedFirst")
+        if rf then roots[#roots + 1] = rf end
+    end)
+
+    for _, root in ipairs(roots) do
+        if scanned >= 80000 then break end
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            for _, inst in ipairs(desc) do
+                scanned += 1
+                if scanned > 80000 then break end
+                local cls = inst.ClassName
+                if cls == "RemoteEvent" or cls == "RemoteFunction" then
+                    local okp, path = pcall(function() return inst:GetFullName() end)
+                    if okp and path and not spy.remotes[path] then
+                        spy.remotes[path] = {
+                            path = path, class = cls, calls = 0, sigs = {},
+                        }
+                        found += 1
+                    end
+                end
+            end
+        end
+    end
+    spy.dirty = true
+    return found, scanned
+end
+
+local function spy_sorted_remotes()
+    local list = {}
+    for _, e in pairs(spy.remotes) do
+        list[#list + 1] = e
+    end
+    table.sort(list, function(a, b)
+        local ca = (a.calls or 0) + (a.in_calls or 0)
+        local cb = (b.calls or 0) + (b.in_calls or 0)
+        if ca ~= cb then return ca > cb end
+        return tostring(a.path) < tostring(b.path)
+    end)
+    return list
+end
+
+local function spy_top_sigs(e, cap)
+    local out = {}
+    for sig, n in pairs(e.sigs or {}) do
+        out[#out + 1] = { sig = sig, n = n }
+    end
+    table.sort(out, function(a, b) return a.n > b.n end)
+    local parts = {}
+    for i = 1, math.min(#out, cap or 4) do
+        parts[#parts + 1] = string.format("%s ×%d", out[i].sig, out[i].n)
+    end
+    return parts
+end
+
+local function spy_report_remotes()
+    local list = spy_sorted_remotes()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    add("MULTIVERSE v7.2 REMOTE SPY — remote map")
+    add(string.format("place %s · job %s · %s",
+        tostring(game.PlaceId), tostring(game.JobId), timestr()))
+    add(string.format("remotes %d · outbound calls %d · inbound events %d · hooks %s · incoming %s",
+        #list, spy.total_calls, spy.total_inbound,
+        spy.installed and "ON" or "off", spy.incoming and "ON" or "off"))
+    for i = 1, math.min(#list, 150) do
+        local e = list[i]
+        add("")
+        add(string.format("[%d] %s [%s] calls %d · in %d",
+            i, e.path, e.class or "?", e.calls or 0, e.in_calls or 0))
+        local tops = spy_top_sigs(e, 4)
+        for j = 1, #tops do
+            add("      sig " .. tops[j])
+        end
+        if e.last then
+            add("      last " .. tostring(e.last_method or "?") .. "(" .. e.last .. ")")
+        end
+        if e.last_ret then add("      ret  " .. e.last_ret) end
+        if e.last_in then
+            add("      in   " .. tostring(e.last_in_key or "OnClientEvent") .. "(" .. e.last_in .. ")")
+        end
+    end
+    local text = table.concat(lines, "\n")
+    if #text > 220000 then
+        text = text:sub(1, 220000) .. "\n…(truncated at 220 KB)"
+    end
+    return text
+end
+
+local function spy_report_calls()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    add("MULTIVERSE v7.2 REMOTE SPY — call log")
+    add(string.format("place %s · job %s · %s",
+        tostring(game.PlaceId), tostring(game.JobId), timestr()))
+    add(string.format("outbound %d · inbound %d · rings %d/%d · %d/%d",
+        spy.total_calls, spy.total_inbound,
+        #spy.calls, spy.calls_max, #spy.inbound_log, spy.inbound_max))
+    add("")
+    add("== OUTBOUND (FireServer / InvokeServer) ==")
+    for i = 1, #spy.calls do
+        local c = spy.calls[i]
+        add(string.format("%s  %s :%s(%s)  //  %s",
+            c.t, c.path, c.method, c.sig, c.preview))
+    end
+    add("")
+    add("== INBOUND (OnClientEvent / OnClientInvoke) ==")
+    for i = 1, #spy.inbound_log do
+        local c = spy.inbound_log[i]
+        add(string.format("%s  %s %s(%s)  //  %s",
+            c.t, c.path, c.key, c.sig, c.preview))
+    end
+    local text = table.concat(lines, "\n")
+    if #text > 220000 then text = text:sub(1, 220000) .. "\n…(truncated)" end
+    return text
+end
+
+local function spy_report_actors()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    add("MULTIVERSE v7.2 ACTOR RECON")
+    add(string.format("place %s · job %s · %s",
+        tostring(game.PlaceId), tostring(game.JobId), timestr()))
+    add("")
+
+    add("== HUMANOIDS ==")
+    local seen = {}
+    local hcount = 0
+    local function add_humanoid(h)
+        if seen[h] then return end
+        seen[h] = true
+        hcount += 1
+        if hcount > 120 then return end
+        local okp, path = pcall(function() return h:GetFullName() end)
+        local hp, mh, ws, jp, ujp = 0, 0, 0, 0, false
+        pcall(function()
+            hp = h.Health
+            mh = h.MaxHealth
+            ws = h.WalkSpeed
+            jp = h.JumpPower
+            ujp = h.UseJumpPower
+        end)
+        add(string.format("[%d] %s  HP %.0f/%.0f · WS %.1f · JP %.1f · useJumpPower %s",
+            hcount, okp and path or "?", hp, mh, ws, jp, tostring(ujp)))
+    end
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character then
+            local h = plr.Character:FindFirstChildOfClass("Humanoid")
+            if h then add_humanoid(h) end
+        end
+    end
+    do
+        local okd, desc = pcall(function() return workspace:GetDescendants() end)
+        if okd and desc then
+            local scanned = 0
+            for _, inst in ipairs(desc) do
+                scanned += 1
+                if scanned > 60000 then break end
+                if inst.ClassName == "Humanoid" then add_humanoid(inst) end
+            end
+        end
+    end
+    add(string.format("humanoids listed: %d", hcount))
+    add("")
+
+    add("== TOOLS ==")
+    local tools = {}
+    local function gather_tools(root)
+        if #tools >= 120 then return end
+        local okd, desc = pcall(function() return root:GetDescendants() end)
+        if not okd or not desc then return end
+        for _, inst in ipairs(desc) do
+            if #tools >= 120 then break end
+            if inst.ClassName == "Tool" then
+                tools[#tools + 1] = inst
+            end
+        end
+    end
+    gather_tools(workspace)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local bp = plr:FindFirstChildOfClass("Backpack")
+        if bp then gather_tools(bp) end
+    end
+    if #tools == 0 then add("(none)") end
+    for i = 1, #tools do
+        local t = tools[i]
+        local okp, path = pcall(function() return t:GetFullName() end)
+        local req, drop = false, true
+        pcall(function()
+            req = t.RequiresHandle
+            drop = t.CanBeDropped
+        end)
+        local vals = {}
+        for _, c in ipairs(t:GetChildren()) do
+            if #vals >= 8 then break end
+            if c:IsA("ValueBase") then
+                local v = nil
+                pcall(function() v = c.Value end)
+                vals[#vals + 1] = string.format("%s=%s", c.Name, spy_trunc(tostring(v), 32))
+            end
+        end
+        add(string.format("[%d] %s  requiresHandle %s · droppable %s%s",
+            i, okp and path or "?", tostring(req), tostring(drop),
+            (#vals > 0) and ("  values: " .. table.concat(vals, ", ")) or ""))
+    end
+    add("")
+
+    add("== COLLECTION TAGS ==")
+    local tag_counts = {}
+    do
+        local okd, desc = pcall(function() return workspace:GetDescendants() end)
+        if okd and desc then
+            local scanned = 0
+            for _, inst in ipairs(desc) do
+                scanned += 1
+                if scanned > 30000 then break end
+                local okt, tags = pcall(CollectionService.GetTags, CollectionService, inst)
+                if okt and type(tags) == "table" then
+                    for _, tag in ipairs(tags) do
+                        local e = tag_counts[tag]
+                        if not e then
+                            e = { n = 0 }
+                            tag_counts[tag] = e
+                        end
+                        e.n += 1
+                    end
+                end
+            end
+        end
+    end
+    local tag_list = {}
+    for tag, e in pairs(tag_counts) do tag_list[#tag_list + 1] = { tag = tag, n = e.n } end
+    table.sort(tag_list, function(a, b) return a.n > b.n end)
+    if #tag_list == 0 then add("(none)") end
+    for i = 1, math.min(#tag_list, 100) do
+        add(string.format("%-30s ×%d", tostring(tag_list[i].tag), tag_list[i].n))
+    end
+
+    local text = table.concat(lines, "\n")
+    if #text > 220000 then text = text:sub(1, 220000) .. "\n…(truncated)" end
+    return text
+end
+
+local function spy_report_scripts()
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    add("MULTIVERSE v7.2 SCRIPT DUMP")
+    add(string.format("place %s · job %s · %s",
+        tostring(game.PlaceId), tostring(game.JobId), timestr()))
+
+    local decompiler = nil
+    if type(decompile) == "function" then decompiler = decompile end
+    local bytecoder = nil
+    if type(getscriptbytecode) == "function" then bytecoder = getscriptbytecode end
+
+    local roots = {}
+    local function add_root(label, inst)
+        if inst then roots[#roots + 1] = { label = label, inst = inst } end
+    end
+    add_root("Workspace", workspace)
+    pcall(function() add_root("ReplicatedStorage", game:GetService("ReplicatedStorage")) end)
+    pcall(function() add_root("ReplicatedFirst", game:GetService("ReplicatedFirst")) end)
+    pcall(function() add_root("StarterGui", game:GetService("StarterGui")) end)
+    pcall(function() add_root("StarterPack", game:GetService("StarterPack")) end)
+    add_root("PlayerScripts", LocalPlayer:FindFirstChild("PlayerScripts"))
+    add_root("PlayerGui", LocalPlayer:FindFirstChild("PlayerGui"))
+    add_root("Backpack", LocalPlayer:FindFirstChildOfClass("Backpack"))
+    if LocalPlayer.Character then add_root("Character", LocalPlayer.Character) end
+
+    local SCRIPT_CLASSES = { Script = true, LocalScript = true, ModuleScript = true }
+    local found, dumped, total = 0, 0, 0
+    for _, r in ipairs(roots) do
+        local okd, desc = pcall(function() return r.inst:GetDescendants() end)
+        if okd and desc then
+            for _, inst in ipairs(desc) do
+                if SCRIPT_CLASSES[inst.ClassName] then
+                    found += 1
+                    local okp, path = pcall(function() return inst:GetFullName() end)
+                    local fpath = okp and path or "?"
+                    local src = nil
+                    if decompiler then
+                        local ok, s = pcall(decompiler, inst)
+                        if ok and type(s) == "string" and #s > 0 then src = s end
+                    end
+                    if src then
+                        dumped += 1
+                        local head = string.format("--===== %s [%s] %d bytes =====",
+                            fpath, inst.ClassName, #src)
+                        if total + #head + #src > 180000 then
+                            add(string.format("-- [skipped — cap] %s [%s]", fpath, inst.ClassName))
+                        else
+                            add(head)
+                            add(src)
+                            total += #head + #src
+                        end
+                    else
+                        local note = ""
+                        if bytecoder then
+                            local okb, bc = pcall(bytecoder, inst)
+                            if okb and type(bc) == "string" and #bc > 0 then
+                                note = string.format(" · bytecode %d bytes (no decompiler)", #bc)
+                            end
+                        end
+                        add(string.format("-- %s [%s]%s", fpath, inst.ClassName, note))
+                    end
+                end
+            end
+        end
+    end
+    if found == 0 then add("(no scripts found)") end
+    add(string.format("\nscripts found %d · decompiled %d", found, dumped))
+    local text = table.concat(lines, "\n")
+    if #text > 220000 then text = text:sub(1, 220000) .. "\n…(truncated)" end
+    return text
+end
+
+-- one clipboard dump: error log + scan + remote map + call log + actors + scripts
+local function spy_report_all()
+    local master_cap = 380000
+    local parts = {}
+    local total = 0
+
+    local function push(title, text, cap)
+        if total >= master_cap then return end
+        text = tostring(text or "")
+        local room = math.min(master_cap - total, cap or master_cap)
+        local chunk = text
+        if #chunk > room then
+            chunk = chunk:sub(1, math.max(0, room - 48)) .. "\n…(section truncated)"
+        end
+        parts[#parts + 1] = string.format("======== %s ========", title)
+        parts[#parts + 1] = chunk
+        parts[#parts + 1] = ""
+        total += #chunk
+    end
+
+    push("ERROR LOG", console_report_text(), 8000)
+    push("WORLD SCAN", scanner_report(), 80000)
+    push("REMOTE MAP", spy_report_remotes(), 60000)
+    push("CALL LOG (OUT + IN)", spy_report_calls(), 60000)
+    push("ACTOR RECON", spy_report_actors(), 40000)
+    push("SCRIPT DUMP", spy_report_scripts(), 120000)
+
+    return table.concat(parts, "\n")
+end
+
+-- ================================================================
+-- World Spy UI — Admin Console section
+-- ================================================================
+guarded("World Spy page", function()
+    local s_spy = dashboard.section(P_Admin, "World Spy — Recon")
+
+    local spy_label = dashboard.label(s_spy, { text = "spy: off · remotes 0 · calls 0" })
+    spy.refresh_label = function()
+        local n = 0
+        for _ in pairs(spy.remotes) do n += 1 end
+        spy_label.set(string.format("spy %s · incoming %s · remotes %d · calls %d · in %d",
+            spy.enabled and "ON" or "off",
+            spy.incoming and "ON" or "off",
+            n, spy.total_calls, spy.total_inbound))
+    end
+    spy.refresh_label()
+
+    task.spawn(function()
+        while dashboard.gui.Parent do
+            task.wait(0.5)
+            if spy.dirty then
+                spy.dirty = false
+                if spy.refresh_label then pcall(spy.refresh_label) end
+            end
+        end
+    end)
+
+    dashboard.toggle(s_spy, {
+        text = "Remote Spy — hook FireServer / InvokeServer",
+        default = false,
+        flag = "spyremote",
+        callback = function(on)
+            if on then
+                if not spy_install() then
+                    dashboard.notify("spy", "hooks unavailable — executor only", 4)
+                    dashboard.set_flag("spyremote", false, true)
+                    return
+                end
+                spy.enabled = true
+            else
+                spy.enabled = false
+            end
+            spy.refresh_label()
+        end,
+    })
+
+    dashboard.toggle(s_spy, {
+        text = "Incoming Spy — wrap OnClientEvent / OnClientInvoke",
+        default = false,
+        flag = "spyincoming",
+        callback = function(on)
+            if on then
+                if not spy_install() then
+                    dashboard.notify("spy", "hooks unavailable — executor only", 4)
+                    dashboard.set_flag("spyincoming", false, true)
+                    return
+                end
+            end
+            spy.incoming = on and true or false
+            spy.refresh_label()
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Scan Remotes",
+        callback = function()
+            local found, scanned = spy_scan_remotes()
+            dashboard.notify("spy", string.format("remotes %d found · %d instances walked", found, scanned), 3)
+            spy.refresh_label()
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Copy All (Everything) — one clipboard dump",
+        callback = function()
+            local text = spy_report_all()
+            local ok = pcall(function() setclipboard(text) end)
+            dashboard.notify("spy", ok and ("master dump copied · " .. #text .. " chars") or "clipboard unavailable", 4)
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Copy Remote Report",
+        callback = function()
+            local text = spy_report_remotes()
+            local ok = pcall(function() setclipboard(text) end)
+            dashboard.notify("spy", ok and ("remote report copied · " .. #text .. " chars") or "clipboard unavailable", 3)
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Copy Call Log (out + in)",
+        callback = function()
+            local text = spy_report_calls()
+            local ok = pcall(function() setclipboard(text) end)
+            dashboard.notify("spy", ok and ("call log copied · " .. #text .. " chars") or "clipboard unavailable", 3)
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Copy Actor Report (humanoids · tools · tags)",
+        callback = function()
+            local text = spy_report_actors()
+            local ok = pcall(function() setclipboard(text) end)
+            dashboard.notify("spy", ok and ("actor report copied · " .. #text .. " chars") or "clipboard unavailable", 3)
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Copy Scripts (decompile client scripts)",
+        callback = function()
+            local text = spy_report_scripts()
+            local ok = pcall(function() setclipboard(text) end)
+            dashboard.notify("spy", ok and ("script dump copied · " .. #text .. " chars") or "clipboard unavailable", 3)
+        end,
+    })
+
+    dashboard.button(s_spy, {
+        text = "Clear Spy Data",
+        callback = function()
+            spy.remotes = {}
+            spy.calls = {}
+            spy.inbound_log = {}
+            spy.signals = {}
+            spy.total_calls = 0
+            spy.total_inbound = 0
+            spy.dirty = true
+            spy.refresh_label()
+            dashboard.notify("spy", "spy data cleared", 2)
+        end,
+    })
+
+    dashboard.label(s_spy, {
+        text = "Hooks need an executor (hookmetamethod). Remote map = every FireServer/InvokeServer arg signature + sample + return, inbound OnClientEvent args. Actor report = humanoid stats (HP/WS/JP), tool values, CollectionService tags. Script dump = decompiled client scripts when decompile() exists, else names + bytecode size. Workflow: toggle Remote Spy ON → Scan Remotes → play normally → Copy All (Everything) → build feature on the real protocol.",
+    })
+end)
+
+-- ================================================================
+-- scanner heartbeat — one connection, budgeted
+-- ================================================================
+RunService.Heartbeat:Connect(function(dt)
+    pcall(scanner_tick, dt)
+end)
+
+-- ================================================================
+-- keybind — hide / show window
+-- ================================================================
+UIS.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if dashboard.is_binding() then return end
+
+    local menu_key = flags.menukey
+    if menu_key and menu_key ~= "None" and input.KeyCode.Name == menu_key then
+        dashboard.set_hidden(dashboard.main.Visible)
+    end
+end)
+
+dashboard.notify("multiverse",
+    "v7.2 admin build loaded · " .. (dashboard.is_touch and "touch" or "desktop") .. " layout", 4)
