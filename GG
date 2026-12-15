@@ -1,16 +1,15 @@
 --[[
-    ARCEUS SLEIGH LOG v4  ::  specialized traffic logger
+    ARCEUS SLEIGH LOG v5  ::  specialized traffic logger + client source dumper
     executor : Arceus X (Android) / syn-compatible
     writes   : /storage/emulated/0/Arceus X/Workspace/arceus_sleigh_log.txt
+               /storage/emulated/0/Arceus X/Workspace/arceus_sleigh_src.txt
 
-    auto-filter : instance name OR ancestor name contains "sleigh" (case-insensitive)
-    captures    : FireServer / InvokeServer (with return), OnClientEvent callbacks
-                  created after injection, ProximityPrompt triggers
-    START LOG   : truncates file, writes header, scans architecture (ARCH lines)
-    STOP LOG    : flushes, appends summary footer, file ready
-
-    format : time | TAG | Class | path | method | (args) [=> (ret)]
-    tags   : FIRE / INVOKE / RECV / PROMPT / ARCH
+    v5:
+      - timestamps fixed (os.date %H:%M:%S + os.clock ms)
+      - node cap 150k (last run hit 60k exactly)
+      - children of matched folders/models logged too (childof= marker)
+      - matched LocalScript/ModuleScript sources dumped via decompile/getsource
+      - DUMP CLIENT SRC button (works without logging)
 ]]
 
 local Players = game:GetService("Players")
@@ -19,10 +18,12 @@ local TweenService = game:GetService("TweenService")
 
 local CFG = {
     file = "arceus_sleigh_log.txt",
+    src_file = "arceus_sleigh_src.txt",
     keywords = { "sleigh" },
     max_arch = 400,
-    max_nodes = 60000,
+    max_nodes = 150000,
     soft_cap_mb = 48,
+    src_limit = 180 * 1024,
 }
 
 --=============================================================================
@@ -34,22 +35,28 @@ end
 local unpack_fn = table.unpack
 if not unpack_fn then unpack_fn = unpack end
 
-local function now_str()
-    local ok, s = pcall(function()
-        return DateTime.now():FormatLocalTime("YYYY-MM-DD HH:MM:SS", "en-us")
-    end)
+local function hms()
+    local ok, s = pcall(function() return os.date("%H:%M:%S") end)
     if ok and type(s) == "string" then return s end
-    return tostring(os.time())
+    local ok2, s2 = pcall(function()
+        return DateTime.now():FormatLocalTime("HH:mm:ss", "en-us")
+    end)
+    if ok2 and type(s2) == "string" then return s2 end
+    return "00:00:00"
 end
 
 local function stamp()
-    local base = "00:00:00"
+    return string.format("%s.%03d", hms(), math.floor((os.clock() % 1) * 1000))
+end
+
+local function now_str()
     local ok, s = pcall(function()
-        return DateTime.now():FormatLocalTime("HH:MM:SS", "en-us")
+        return DateTime.now():FormatLocalTime("YYYY-MM-DD HH:mm:ss", "en-us")
     end)
-    if ok and type(s) == "string" then base = s end
-    local ms = math.floor((tick() % 1) * 1000)
-    return string.format("%s.%03d", base, ms)
+    if ok and type(s) == "string" then return s end
+    local ok2, s2 = pcall(function() return os.date("%Y-%m-%d %H:%M:%S") end)
+    if ok2 and type(s2) == "string" then return s2 end
+    return tostring(os.time())
 end
 
 local function ser_arg(v, depth)
@@ -162,20 +169,61 @@ local function is_target(inst)
 end
 
 --=============================================================================
--- log store (queue -> streamed append / buffered single write)
+-- writers (append stream, buffered fallback)
+--=============================================================================
+local function make_writer(file)
+    local w = {
+        file = file,
+        append_ok = type(appendfile) == "function",
+        started = false,
+        pending = {},
+        bytes = 0,
+    }
+    function w.write(text)
+        w.bytes = w.bytes + #text
+        if w.append_ok then
+            local ok
+            if not w.started then
+                ok = pcall(writefile, w.file, text)
+            else
+                ok = pcall(appendfile, w.file, text)
+            end
+            if ok then w.started = true return true end
+            w.append_ok = false
+            w.pending[#w.pending + 1] = text
+            return false
+        else
+            w.pending[#w.pending + 1] = text
+            return true
+        end
+    end
+    function w.finalize()
+        if #w.pending > 0 then
+            local blob = table.concat(w.pending)
+            w.pending = {}
+            local existing = ""
+            if w.started then
+                local okr, cur = pcall(readfile, w.file)
+                if okr and type(cur) == "string" then existing = cur end
+            end
+            pcall(writefile, w.file, existing .. blob)
+        end
+    end
+    return w
+end
+
+--=============================================================================
+-- log store
 --=============================================================================
 local LOG = {
     on = false,
     file = CFG.file,
-    append_ok = type(appendfile) == "function",
     queue = {},
-    pending = {},
-    bytes = 0,
-    records = 0,
     counts = {},
     remotes = {},
-    header_done = false,
+    records = 0,
     t0 = 0,
+    writer = nil,
     flush_cb = nil,
 }
 
@@ -186,39 +234,60 @@ local function enqueue(tag, line)
 end
 
 local function flush_log()
+    if not LOG.writer then return end
     if #LOG.queue == 0 then return end
     local chunk = table.concat(LOG.queue, "\n") .. "\n"
     LOG.queue = {}
-    if LOG.append_ok then
-        local ok
-        if not LOG.header_done then
-            ok = pcall(writefile, LOG.file, chunk)
-        else
-            ok = pcall(appendfile, LOG.file, chunk)
-        end
-        if ok then
-            LOG.header_done = true
-            LOG.bytes = LOG.bytes + #chunk
-        end
-    else
-        LOG.pending[#LOG.pending + 1] = chunk
-        LOG.bytes = LOG.bytes + #chunk
-    end
+    LOG.writer.write(chunk)
 end
 
 --=============================================================================
--- architecture scan (auto discovery of sleigh-related objects)
+-- architecture scan  (auto discovery, one level of children of matches)
 --=============================================================================
+local scripts_found = {}
+local script_set = setmetatable({}, { __mode = "k" })
 local scan_running = false
-local function spawn_arch_scan()
+local dump_sources
+
+local function spawn_arch_scan(standalone)
     if scan_running then return end
     scan_running = true
     task.spawn(function()
-        local found, remotes, visited = 0, 0, 0
+        local found, remotes = 0, 0
+        local seen = {}
         local queue = { game }
         local head = 1
+        local visited = 0
 
-        while head <= #queue and visited < CFG.max_nodes and LOG.on do
+        local function note(inst, extra)
+            if seen[inst] then return end
+            seen[inst] = true
+            local okc, cls = pcall(function() return inst.ClassName end)
+            cls = okc and cls or "?"
+            if cls == "RemoteEvent" or cls == "RemoteFunction" then remotes = remotes + 1 end
+            found = found + 1
+            if found <= CFG.max_arch and LOG.on then
+                local okp, path = pcall(path_of, inst)
+                local tail = extra or ""
+                if cls == "ProximityPrompt" then
+                    local ok1, at = pcall(function() return inst.ActionText end)
+                    local ok2, ot = pcall(function() return inst.ObjectText end)
+                    tail = tail .. " action=" .. tostring(ok1 and at or "") ..
+                           " object=" .. tostring(ok2 and ot or "")
+                end
+                enqueue("ARCH", stamp() .. " | ARCH | " .. cls .. " | " ..
+                    tostring(okp and path or "?") .. " | - | (-" .. tail .. ")")
+            end
+            if cls == "LocalScript" or cls == "ModuleScript" or cls == "Script" then
+                if not script_set[inst] then
+                    script_set[inst] = true
+                    scripts_found[#scripts_found + 1] = inst
+                end
+            end
+        end
+
+        while head <= #queue and visited < CFG.max_nodes do
+            if (not standalone) and (not LOG.on) then break end
             local inst = queue[head]
             head = head + 1
             visited = visited + 1
@@ -232,23 +301,14 @@ local function spawn_arch_scan()
                         if string.find(ln, kw, 1, true) then hit = true break end
                     end
                     if hit then
-                        local okc, cls = pcall(function() return inst.ClassName end)
-                        if okc then
-                            if cls == "RemoteEvent" or cls == "RemoteFunction" then
-                                remotes = remotes + 1
-                            end
-                            found = found + 1
-                            if found <= CFG.max_arch then
-                                local okp, path = pcall(path_of, inst)
-                                local extra = ""
-                                if cls == "ProximityPrompt" then
-                                    local ok1, at = pcall(function() return inst.ActionText end)
-                                    local ok2, ot = pcall(function() return inst.ObjectText end)
-                                    extra = " action=" .. tostring(ok1 and at or "") ..
-                                            " object=" .. tostring(ok2 and ot or "")
+                        note(inst, "")
+                        local okcc, cls = pcall(function() return inst.ClassName end)
+                        if okcc and (cls == "Folder" or cls == "Model" or cls == "Configuration") then
+                            local okk, kids = pcall(inst.GetChildren, inst)
+                            if okk then
+                                for i = 1, #kids do
+                                    note(kids[i], " childof=" .. nm)
                                 end
-                                enqueue("ARCH", stamp() .. " | ARCH | " .. cls .. " | " ..
-                                    (okp and path or "?") .. " | - | (-" .. extra .. ")")
                             end
                         end
                     end
@@ -277,8 +337,77 @@ local function spawn_arch_scan()
                 found .. " remotes=" .. remotes .. " scanned=" .. visited .. ")")
             pcall(flush_log)
         end
+
         scan_running = false
+        if #scripts_found > 0 then
+            pcall(dump_sources)
+        end
     end)
+end
+
+--=============================================================================
+-- client source dump
+--=============================================================================
+local function get_source(inst)
+    if type(decompile) == "function" then
+        local ok, s = pcall(decompile, inst)
+        if ok and type(s) == "string" and #s > 0 then return s, "decompile" end
+    end
+    if type(getsource) == "function" then
+        local ok, s = pcall(getsource, inst)
+        if ok and type(s) == "string" and #s > 0 then return s, "getsource" end
+    end
+    if type(getscriptbytecode) == "function" then
+        local ok, b = pcall(getscriptbytecode, inst)
+        if ok and type(b) == "string" and #b > 0 then
+            return "--[[ bytecode only: " .. tostring(#b) ..
+                " bytes — no decompiler on this executor; decode the bytecode locally ]]\n", "bytecode"
+        end
+    end
+    return nil, nil
+end
+
+dump_sources = function()
+    if #scripts_found == 0 then
+        if LOG.on then
+            enqueue("ARCH", stamp() .. " | ARCH | SRC | - | - | (no script instances matched)")
+            pcall(flush_log)
+        end
+        return
+    end
+
+    local sw = make_writer(CFG.src_file)
+    sw.write("# ARCEUS SLEIGH SRC v5\n# generated: " .. now_str() ..
+        "\n# place_id : " .. tostring(game.PlaceId) .. "\n")
+
+    for _, inst in ipairs(scripts_found) do
+        local okp, path = pcall(path_of, inst)
+        local okc, cls = pcall(function() return inst.ClassName end)
+        local src, how = get_source(inst)
+        local bar = "-- " .. string.rep("=", 70)
+        local head = "\n" .. bar .. "\n-- " .. tostring(okc and cls or "Script") .. " : " ..
+            tostring(okp and path or "?") .. "\n-- via " .. tostring(how or "unavailable") ..
+            "\n" .. bar .. "\n"
+        if src then
+            if #src > CFG.src_limit then
+                src = src:sub(1, CFG.src_limit) .. "\n-- ...truncated...\n"
+            end
+            sw.write(head .. src .. "\n")
+            if LOG.on then
+                enqueue("ARCH", stamp() .. " | ARCH | SRC | " .. tostring(okp and path or "?") ..
+                    " | " .. tostring(how) .. " | (" .. tostring(#src) .. " chars)")
+            end
+        else
+            sw.write(head .. "-- [no source available on this executor]\n")
+            if LOG.on then
+                enqueue("ARCH", stamp() .. " | ARCH | SRC | " .. tostring(okp and path or "?") ..
+                    " | unavailable | (-)")
+            end
+        end
+        task.wait(0.05)
+    end
+    sw.finalize()
+    pcall(flush_log)
 end
 
 --=============================================================================
@@ -288,41 +417,28 @@ local function start_logger()
     if LOG.on then return end
 
     LOG.queue = {}
-    LOG.pending = {}
-    LOG.bytes = 0
-    LOG.records = 0
     LOG.counts = {}
     LOG.remotes = {}
-    LOG.header_done = false
+    LOG.records = 0
     LOG.t0 = os.clock()
     LOG.on = true
+    LOG.writer = make_writer(LOG.file)
+
+    scripts_found = {}
+    script_set = setmetatable({}, { __mode = "k" })
 
     local hdr = {}
-    hdr[#hdr + 1] = "# ARCEUS SLEIGH LOG v4"
+    hdr[#hdr + 1] = "# ARCEUS SLEIGH LOG v5"
     hdr[#hdr + 1] = "# started  : " .. now_str()
     hdr[#hdr + 1] = "# place_id : " .. tostring(game.PlaceId) .. "   job_id: " .. tostring(game.JobId)
     hdr[#hdr + 1] = "# filter   : " .. table.concat(CFG.keywords, ", ")
     hdr[#hdr + 1] = "# format   : time | TAG | Class | path | method | (args) [=> (ret)]"
     hdr[#hdr + 1] = "# tags     : FIRE FireServer / INVOKE InvokeServer (=> return) / RECV OnClientEvent / PROMPT prompt trigger / ARCH discovered"
-    hdr[#hdr + 1] = "# note     : RECV catches OnClientEvent connections made AFTER script load"
+    hdr[#hdr + 1] = "# note     : RECV catches OnClientEvent connections made AFTER script load; ARCH includes children of matched folders"
     hdr[#hdr + 1] = "# ---"
-    local header_txt = table.concat(hdr, "\n") .. "\n"
+    LOG.writer.write(table.concat(hdr, "\n") .. "\n")
 
-    if LOG.append_ok then
-        if pcall(writefile, LOG.file, header_txt) then
-            LOG.header_done = true
-            LOG.bytes = #header_txt
-        else
-            LOG.append_ok = false
-            LOG.pending[#LOG.pending + 1] = header_txt
-            LOG.bytes = #header_txt
-        end
-    else
-        LOG.pending[#LOG.pending + 1] = header_txt
-        LOG.bytes = #header_txt
-    end
-
-    spawn_arch_scan()
+    spawn_arch_scan(false)
 end
 
 local function stop_logger()
@@ -340,19 +456,8 @@ local function stop_logger()
     for _ in pairs(LOG.remotes) do rc = rc + 1 end
     lines[#lines + 1] = "# remotes : " .. rc .. " matched paths in traffic"
     lines[#lines + 1] = string.format("# stopped : %s (%.1fs)", now_str(), os.clock() - LOG.t0)
-    local foot = table.concat(lines, "\n") .. "\n"
-
-    if LOG.append_ok and LOG.header_done then
-        pcall(appendfile, LOG.file, foot)
-        LOG.bytes = LOG.bytes + #foot
-    else
-        LOG.pending[#LOG.pending + 1] = foot
-        local all = table.concat(LOG.pending)
-        if pcall(writefile, LOG.file, all) then
-            LOG.bytes = #all
-            LOG.pending = {}
-        end
-    end
+    LOG.writer.write(table.concat(lines, "\n") .. "\n")
+    LOG.writer.finalize()
 
     if LOG.flush_cb then pcall(LOG.flush_cb) end
 end
@@ -386,7 +491,7 @@ local function record_event(tag, inst, meth, args_pack, ret_pack)
 end
 
 --=============================================================================
--- hooks  (__namecall FireServer/InvokeServer/Connect  +  __index OnClientEvent)
+-- hooks
 --=============================================================================
 local HOOKS = { installed = false, err = nil }
 local orig_namecall, orig_index
@@ -522,10 +627,9 @@ local function install_prompt_hooks()
             if LOG.on and prompt ~= nil then
                 local okt, t = pcall(is_target, prompt)
                 if okt and t then
-                    local a = pack("")
                     local ok1, at = pcall(function() return prompt.ActionText end)
                     local ok2, ot = pcall(function() return prompt.ObjectText end)
-                    a = pack(ok1 and at or "", ok2 and ot or "")
+                    local a = pack(ok1 and at or "", ok2 and ot or "")
                     pcall(record_event, "PROMPT", prompt, "fireproximityprompt", a, nil)
                 end
             end
@@ -625,7 +729,7 @@ local function make_dashboard(opts)
     local cam = workspace.CurrentCamera
     local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
     local W = math.min(opts.width or 470, math.max(280, vp.X - 12))
-    local H = math.min(opts.height or 440, math.max(240, vp.Y - 12))
+    local H = math.min(opts.height or 470, math.max(240, vp.Y - 12))
 
     local root = Instance.new("Frame")
     root.Name = "Window"
@@ -813,7 +917,6 @@ local function make_dashboard(opts)
     reg(ls, "Color")
     reg(logo, "TextColor3")
 
-    -- global input handling (hit-tested)
     local function in_rect(obj, pos)
         local a = obj.AbsolutePosition
         local s = obj.AbsoluteSize
@@ -907,7 +1010,6 @@ local function make_dashboard(opts)
         set_minimized(not minimized)
     end)
 
-    -- accent cycle + logo pulse
     local function apply_accent(c)
         local info = TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
         for i = #targets, 1, -1 do
@@ -969,15 +1071,16 @@ install_prompt_hooks()
 
 local dash = make_dashboard({
     title = "ARCEUS // SLEIGH LOG",
-    subtitle = "specialized traffic logger v4",
+    subtitle = "v5 traffic + client source",
     width = 470,
-    height = 440,
+    height = 470,
 })
 
-dash.label("tap the 💠 logo to hide or show this window · logo is draggable anywhere", 18)
-dash.label("<b>OUTPUT</b>  /storage/emulated/0/Arceus X/Workspace/" .. CFG.file, 30)
+dash.label("tap the 💠 logo to hide/show · drag logo anywhere · STOP flushes the file", 18)
+dash.label("<b>LOG</b>  /storage/emulated/0/Arceus X/Workspace/" .. CFG.file, 30)
+dash.label("<b>SRC</b>  /storage/emulated/0/Arceus X/Workspace/" .. CFG.src_file, 30)
 dash.label("<b>FILTER</b>  " .. table.concat(CFG.keywords, ", ") ..
-    "  (name or ancestor, case-insensitive)", 30)
+    "  (name or ancestor; children of matches included)", 30)
 
 local status_lbl = dash.label(
     "idle — hooks: " .. (HOOKS.installed and "active" or ("FAILED (" .. tostring(HOOKS.err) .. ")")), 86)
@@ -988,7 +1091,7 @@ dash.button("START LOG", function()
         return
     end
     start_logger()
-    status_lbl.Text = "logging ... filter: " .. table.concat(CFG.keywords, ",")
+    status_lbl.Text = "logging ... play a sleigh run now"
 end)
 
 dash.button("STOP LOG", function()
@@ -999,6 +1102,15 @@ dash.button("STOP LOG", function()
     stop_logger()
 end)
 
+dash.button("DUMP CLIENT SRC", function()
+    if scan_running then
+        status_lbl.Text = "scan already running"
+        return
+    end
+    status_lbl.Text = "scanning for sleigh scripts ..."
+    spawn_arch_scan(true)
+end)
+
 LOG.flush_cb = function()
     local c = {}
     for k, v in pairs(LOG.counts) do c[#c + 1] = k .. "=" .. v end
@@ -1006,8 +1118,9 @@ LOG.flush_cb = function()
     local rc = 0
     for _ in pairs(LOG.remotes) do rc = rc + 1 end
     status_lbl.Text = string.format("%s · %d lines · %.1f KB · remotes %d\n%s",
-        LOG.on and "live" or "stopped", LOG.records, LOG.bytes / 1024, rc,
-        table.concat(c, " "))
+        LOG.on and "live" or "stopped", LOG.records,
+        (LOG.writer and LOG.writer.bytes or 0) / 1024, rc,
+        #c > 0 and table.concat(c, " ") or "no events")
 end
 
 task.spawn(function()
@@ -1015,12 +1128,12 @@ task.spawn(function()
         task.wait(0.5)
         if LOG.on then
             pcall(flush_log)
-            if LOG.bytes > CFG.soft_cap_mb * 1024 * 1024 then
+            if LOG.writer and LOG.writer.bytes > CFG.soft_cap_mb * 1024 * 1024 then
                 pcall(stop_logger)
             end
         end
     end
 end)
 
-print("[ARC] sleigh logger v4 ready — hooks " ..
+print("[ARC] sleigh logger v5 ready — hooks " ..
     (HOOKS.installed and "active" or ("FAILED: " .. tostring(HOOKS.err))))
